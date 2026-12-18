@@ -8,6 +8,7 @@
 #include <sys/resource.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <vector>
 
@@ -67,6 +68,7 @@ struct MMContext {
     MMBuffer* const_buf;
     size_t const_offset;
     bool residency_dirty;
+    uint64_t wait_ema_ns;
 };
 
 extern "C" {
@@ -212,6 +214,7 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_buf = nullptr;
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
+        ctx->wait_ema_ns = 0;
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -257,6 +260,7 @@ void mm_residency_release(MMContext* ctx) {
             [ctx->residency commit];
             [ctx->residency endResidency];
             ctx->residency_dirty = false;
+        ctx->wait_ema_ns = 0;
             ctx->residency = nil;
         }
     }
@@ -464,6 +468,7 @@ int mm_residency_commit(MMContext* ctx) {
             [ctx->residency commit];
             [ctx->residency requestResidency];
             ctx->residency_dirty = false;
+        ctx->wait_ema_ns = 0;
         }
         for (int b = 0; b < NUM_BANKS; ++b) {
             if (ctx->bank_dirty[b] && ctx->bank_res[b]) {
@@ -577,6 +582,7 @@ int mm_cmd_begin(MMContext* ctx) {
         if (ctx->residency_dirty) {
             [ctx->residency commit];
             ctx->residency_dirty = false;
+        ctx->wait_ema_ns = 0;
         }
         if (ctx->bank_dirty[ctx->active_bank] && ctx->bank_res[ctx->active_bank]) {
             [ctx->bank_res[ctx->active_bank] commit];
@@ -722,6 +728,20 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     return 0;
 }
 
+static int g_spin_mode = -1; // lazy init from GLM53_SPIN_MODE (default 3 = adaptive tail P-core spin)
+
+static int get_spin_mode(void) {
+    if (g_spin_mode < 0) {
+        const char* v = getenv("GLM53_SPIN_MODE");
+        g_spin_mode = (v && v[0]) ? atoi(v) : 0;
+    }
+    return g_spin_mode;
+}
+
+void mm_set_spin_mode(int mode) {
+    g_spin_mode = mode;
+}
+
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
@@ -729,17 +749,39 @@ void mm_set_qos_interactive(void) {
 
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
     if (!ctx) return -1;
-    // Ultra-low-latency MTLSharedEvent spin-wait path (safe with 3-Bank Split-Queue Residency:
-    // every bank <= 185 GiB, so commit + signalEvent <= 370 GiB << 480 GiB maxWired!).
     if (!timing) {
         [ctx->cmdbuf endCommandBuffer];
         id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
+
+        int mode = get_spin_mode();
         uint64_t spin_start = monotonic_ns();
+        if (mode == 1) {
+            // Pure kernel sleep wait (zero CPU spin)
+            if (ctx->event.signaledValue < target) {
+                if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
+                    fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
+                    return -1;
+                }
+            }
+            return 0;
+        }
+        if (mode == 3 && ctx->wait_ema_ns > 8000000ULL && ctx->wait_ema_ns < 200000000ULL) {
+            // Adaptive tail P-core DVFS spin: sleep until ~4ms before predicted GPU completion,
+            // then tight P-core spin to ramp DVFS & catch MTLSharedEvent in <1us!
+            uint64_t sleep_ns = (ctx->wait_ema_ns > 5000000ULL) ? (ctx->wait_ema_ns - 5000000ULL) : 0ULL;
+            if (sleep_ns > 1000000ULL && ctx->event.signaledValue < target) {
+                struct timespec ts;
+                ts.tv_sec = (time_t)(sleep_ns / 1000000000ULL);
+                ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
+                nanosleep(&ts, nullptr);
+            }
+        }
+        uint64_t spin_cap_ns = (mode == 0) ? 15000000ULL : 180000000ULL;
         while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 15000000ULL) {
+            if ((monotonic_ns() - spin_start) > spin_cap_ns) {
                 if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
                     fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
                     return -1;
@@ -749,6 +791,12 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
             #if defined(__aarch64__)
             asm volatile("yield" ::: "memory");
             #endif
+        }
+        uint64_t elapsed_ns = monotonic_ns() - spin_start;
+        if (elapsed_ns >= 3000000ULL && elapsed_ns <= 180000000ULL) {
+            ctx->wait_ema_ns = (ctx->wait_ema_ns == 0)
+                ? elapsed_ns
+                : (uint64_t)(0.75 * (double)ctx->wait_ema_ns + 0.25 * (double)elapsed_ns);
         }
         return 0;
     }

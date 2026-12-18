@@ -274,13 +274,29 @@ public:
             return id;
         };
 
-        // Two arenas:
-        //   weight_arena: 16 GiB slabs, single-bank by default on 512 GiB M5 Ultra (0.22ms submit overhead, 0 MB swap on stock iogpu.wired_limit_mb=0!).
-        //   Set GLM53_SINGLE_BANK=0 to force 3-bank split residency.
+        // Two arenas with exact total_hint (eliminates ~6-14 GiB of unused slab tail!)
         bool single_bank = !(getenv("GLM53_SINGLE_BANK") && atoi(getenv("GLM53_SINGLE_BANK")) == 0);
         if (single_bank) cfg.bank_split_layer = (int)cfg.num_layers;
-        weight_arena = new ergo::MetalArena(ctx, 16ull << 30, 0, false, !single_bank);
-        shared_arena = new ergo::MetalArena(ctx, 2ull << 30, 0, false, false);
+        bool need_draft_head = has_mtp && (getenv("GLM53_DRAFT_FULL") && atoi(getenv("GLM53_DRAFT_FULL")) == 0);
+        size_t est_shared = 0, est_weight = 0;
+        for (const auto& kv : repo.tensors) {
+            if (kv.first.rfind("model.embed_tokens.", 0) == 0 ||
+                kv.first.rfind("lm_head.", 0) == 0 ||
+                kv.first == "model.norm.weight") {
+                est_shared += kv.second.nbytes;
+            } else {
+                est_weight += kv.second.nbytes;
+            }
+        }
+        if (use_ext_mtp) {
+            for (const auto& kv : mtp_repo.tensors) est_weight += kv.second.nbytes;
+        }
+        if (need_draft_head) est_shared += (size_t)260 * 1024 * 1024;
+        // Pad slightly for 4K alignments + BF16->F32 router biases
+        est_shared += 32ull * 1024 * 1024;
+        est_weight += 128ull * 1024 * 1024;
+        weight_arena = new ergo::MetalArena(ctx, 16ull << 30, single_bank ? est_weight : 0, false, !single_bank);
+        shared_arena = new ergo::MetalArena(ctx, 2ull << 30, est_shared, false, false);
 
         std::vector<LoadJob> jobs;
         jobs.reserve(4096);
@@ -365,7 +381,7 @@ public:
         jobs.push_back(LoadJob{get_fd_idx(lm_b_ti->file_path), lm_b_ti->file_offset, lm_b_ti->nbytes, lm_b_sl.cpu_ptr, false});
         lm_head = Q4Mat{lm_w_sl.gpu_addr, lm_s_sl.gpu_addr, lm_b_sl.gpu_addr, cfg.vocab_size, cfg.hidden_size};
 
-        if (has_mtp) {
+        if (need_draft_head) {
             if (const char* env_dl = getenv("GLM53_DRAFT_V")) {
                 uint32_t v = (uint32_t)atoi(env_dl);
                 if (v >= 16384 && v <= cfg.vocab_size) draft_head_lo = v;
@@ -382,6 +398,8 @@ public:
             draft_lm_head_b_s = shared_arena->alloc((size_t)draft_head_rows * row_sb);
             draft_lm_head = Q4Mat{draft_lm_head_w_s.gpu_addr, draft_lm_head_s_s.gpu_addr, draft_lm_head_b_s.gpu_addr,
                                   draft_head_rows, cfg.hidden_size};
+        } else {
+            draft_head_rows = 0;
         }
 
         // Helper to schedule one GlmMoeDsa layer

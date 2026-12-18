@@ -1,16 +1,17 @@
 # glm53-4bit-metal
 
-Bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine for **`GLM-5.3` 4-bit** (`744B` total / `~40B` active MoE, `395 GiB` on disk, `GlmMoeDsaForCausalLM`: 78 layers = 3 Dense + 75 MoE `256E top-8`, MLA 64H `512+64` with traditional interleaved RoPE, DSA sparse top-2048 indexer across 21 full / 57 shared layers, and embedded/external 4-bit Multi-Token Prediction).
+Bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine and native HTTP/SSE server for **`GLM-5.3` 4-bit** (`744B` total / `~40B` active MoE, `395 GiB` on disk, `GlmMoeDsaForCausalLM`: 78 layers = 3 Dense + 75 MoE `256E top-8`, MLA 64H `512+64` with traditional interleaved RoPE, DSA sparse top-2048 indexer across 21 full / 57 shared layers, full **BF16 KV cache**, and embedded/external 4-bit Multi-Token Prediction).
 
-Built and hill-climbed through **Move 37 Rounds 1 & 2** specifically for a **single 512 GB Apple M5 Ultra Mac Studio** running on stock `iogpu.wired_limit_mb=0` with **`0.00 MB` swap growth** and **100% mathematically lossless** execution (`5/5` exact Top-5 rank order, `16/16` bit-exact greedy parity vs `mlx-lm` Control 0, `16/16` bit-exact `AR == MTP`, and unbiased Leviathan/Chen `T > 0` speculative sampling).
+Built and hill-climbed through **Move 37 Rounds 1 → 4** specifically for a **single 512 GB Apple M5 Ultra Mac Studio** running on stock `iogpu.wired_limit_mb=0` with **`0.00 MB` swap growth** and **100% mathematically lossless** execution (`16/16` bit-exact greedy parity vs `mlx-lm` Control 0, `16/16` bit-exact `AR == MTP`, `8/8` exact 4K Non-Absorbed vs Absorbed parity, and unbiased Leviathan/Chen `T > 0` speculative sampling).
 
-### Headline Verified Numbers (Single Apple M5 Ultra 512 GB)
+### Headline Verified Numbers (Single Apple M5 Ultra 512 GB — Move 37 R4)
 
-- **`49.10 tok/s` median / `52.37 tok/s` peak** (`c1 T=0.0` HTTP SSE, `61.62 tok/s` raw probe `K=4`) — **`1.87×–2.35×` faster than `mlx-lm`** (`26.24 tok/s`), breaking past the `43.1 tok/s` pure-AR DRAM bandwidth ceiling via lossless single-command-buffer MTP.
-- **`41.67 tok/s` (`T=0.6`) / `50.39 tok/s` (`T=1.0`)** lossless stochastic decode via Early-Stop Martingale Bayes `K_max=4` + GPU sparse candidate extraction.
-- **`64.00 tok/s` sum-dec (`T=0.0`) / `65.78 tok/s` sum-dec (`T=0.6`)** across 4 concurrent HTTP SSE streams (`121.09 tok/s` raw `c4` probe) via Lazy-Fused Multi-Stream `R*` (`K=2`).
-- **`740.2 tok/s` (4K) / `715.5 tok/s` (16K)** cold HTTP prefill (`776.4` / `744.5 tok/s` raw C++), **`53.7 ms` (4K) / `100.4 ms` (16K)** warm prefix cache TTFT (`103×–230×` faster than cold), **`3/3` 16K Needle-in-a-Haystack PASS**.
-- **`39.0 s` cold start** (`35.86 s` native Direct-DMA load), **`395.5 GiB` post-load / `406.3 GiB` peak RSS**, **`0.00 MB` swap delta**.
+- **`1,157.3 tok/s` (4K CLI, `3.54 s`) / `1,133.7–1,136.1 tok/s` (4K Cold HTTP, 4,106 tok)** — **`2.76×` faster than `mlx-lm`** (`419.7 tok/s`), **`+30%` over R3**, and beating Ultima Forge's `1,145.4 tok/s` 4K MLX4 prefill benchmark via Non-Absorbed Masked FlashMLA (`D=256+256`), direct-gather `BM=128 BK=128` MoE NAX, and homogeneous `bf16×bf16` NAX PV.
+- **`1,066.3 tok/s` (16K CLI, `15.36 s`) / `1,056.5 tok/s` (16K Cold HTTP, 16,503–16,504 tok)** — **`+26.4%` over R3** (`835.6 tok/s`) via balanced `2×8K` chunking (`max_batch=8448`), 8-bit 256-bin byte-radix top-k, and `bf16×bf16` FlashMLA.
+- **`43.5 ms` (4K) / `57.8 ms` (16K)** warm prefix cache TTFT (`270×` faster than cold 16K prefill), **`3/3` cold 16K Needle-in-a-Haystack PASS** (`10% / 50% / 90%`) + **`4K` Needle PASS**.
+- **`49.08 tok/s` median / `52.02 tok/s` peak** (`c1 T=0.0` native C++ HTTP SSE, `61.62 tok/s` raw probe `K=4`) — **`1.87×–2.35×` faster than `mlx-lm`** (`26.24 tok/s`), breaking past the `43.1 tok/s` pure-AR DRAM bandwidth ceiling via single-CB fused MTP, with short-prompt TTFT cut `-19%` (`304–371 ms`).
+- **`73.02 tok/s` sum-dec / `58.60 tok/s` agg-e2e** (`c4 T=0.0` 4× concurrent HTTP SSE) and **`69.83–71.03 tok/s` sum-dec** (`c4 T=0.6`) — zero Python/GIL decode overhead via native C++20 `glm53-http` + O(1) ByteLevel BPE detokenizer (`0/1556` mismatches vs `PreTrainedTokenizerFast`), matching raw diverse C++ CLI (`71.74 tok/s`).
+- **`39–41 s` cold start**, **`395.02 GiB` peak RSS** (`11.3 GiB` lower than R2, well under `430 GiB`), **`0.00 MB` swap growth**, `0` IOGPU errors.
 
 ---
 
@@ -21,22 +22,19 @@ Built and hill-climbed through **Move 37 Rounds 1 & 2** specifically for a **sin
 | **Machine** | Single **Apple M5 Ultra Mac Studio (512 GB unified memory)** |
 | **GPU** | 80-core Apple Silicon GPU with **Metal 4.1 + NAX** (`120.8 TFLOPS` BF16/FP16 NAX) |
 | **Memory Bandwidth** | `990.7 GB/s` unified memory bandwidth |
-| **OS & Toolchain** | **macOS 26.2+ / 27+** with full **Xcode** (`xcrun metal -std=metal4.1`), **uv** for isolated Python `.venv` |
+| **OS & Toolchain** | **macOS 26.2+ / 27+** with either full **Xcode** (`xcrun metal -std=metal4.1`) or **CommandLineTools only** (automatic runtime `.metal` Metal 4.1 compilation!), plus **uv** for isolated Python `.venv` |
 | **Kernel Memory Settings** | **Stock `iogpu.wired_limit_mb=0`** — no `sudo sysctl` tweaks required (`0.00 MB` swap growth) |
-
-> **Optional Multi-Mac Clusters:** This engine runs entirely on a **single** 512 GB Mac Studio. If you are deploying across dual Mac Studios (e.g., for full 8-bit weights or multi-Mac tensor parallelism), configure native macOS Thunderbolt 5 RDMA (`rdma_ctl enable` in Recovery, point-to-point static IPv4 on Thunderbolt Bridge, passwordless SSH, and up to 4× TB5 cables for ~37 GB/s RAM-to-RAM).
 
 ---
 
 ## Intended Model Weights
 
-This engine loads native **MLX affine 4-bit (`group_size=64`) `GlmMoeDsaForCausalLM`** checkpoints derived from [`zai-org/GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3), with optional embedded or external 4-bit MTP (`mtp.*`) weights:
+This engine loads native **MLX affine 4-bit (`group_size=64`) `GlmMoeDsaForCausalLM`** checkpoints derived from [`zai-org/GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3), preserving **100% pure BF16 KV cache precision**, with optional embedded or external 4-bit MTP (`mtp.*`) weights:
 
 - **Base 4-bit MLX Checkpoint:** [`mlx-community/GLM-5.3-4bit`](https://huggingface.co/mlx-community/GLM-5.3-4bit) (quantized from [`zai-org/GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3))
-- **With Embedded 4-bit MTP:** Any `GLM-5.3-4bit-MTP` safetensors directory containing `mtp.eh_proj.weight` (or pass an external MTP directory via `GLM53_MTP_DIR` / `--mtp-dir`; if omitted, the engine also checks a sibling `GLM-5.3-MTP-MLX` folder and falls back gracefully to pure AR if no MTP weights are present).
+- **With Embedded 4-bit MTP:** Any `GLM-5.3-4bit-MTP` safetensors directory containing `mtp.eh_proj.weight` (or pass an external MTP directory via `GLM53_MTP_DIR` / `--mtp-dir`; falls back gracefully to pure AR if no MTP weights are present).
 
 ```bash
-# Install the Hugging Face CLI if needed (via uv or Homebrew)
 hf download mlx-community/GLM-5.3-4bit --local-dir "$HOME/models/zhipu/GLM-5.3-4bit"
 ```
 
@@ -44,66 +42,42 @@ hf download mlx-community/GLM-5.3-4bit --local-dir "$HOME/models/zhipu/GLM-5.3-4
 
 ## What Changes Were Made & Metrics Optimized
 
-### Key Architecture & Move 37 Round 1 → Round 2 Breakthroughs
+### Key Architecture & Move 37 Round 1 → Round 4 Breakthroughs
 
-1. **Single-Bank 16 GiB UltraFusion Residency (`~395 GiB < 480 GiB` maxWS):** Eliminated multi-bank IOGPU eviction/re-wiring (`0.22 ms` submit overhead, `0.00 MB` swap growth on stock `iogpu.wired_limit_mb=0`), jumping `c1` AR from `3.67` → `30.52 tok/s` (`8.3×`). Optional 3-bank mode remains available via `GLM53_SINGLE_BANK=0`.
-2. **16-Thread Direct-DMA (`F_NOCACHE`) Loader + GPU First-Touch Page Striping:** Loads `395 GiB` across 92 safetensors shards in `35.86 s` (`39.0 s` full HTTP ready) with zero macOS UBC double-caching.
-3. **Single-CB Fused `Sync + Draft0..K-1 + 78L Verify` MTP + Full `154,880`-Vocab `lm_head`:** Lazily fuses the previous step's exact target MTP KV sync into Draft 0 inside one `MTL4CommandBuffer`, and replaces the truncated 65K draft head (which missed GLM-5 BPE tokens `>= 65536`) with the full `154,880`-vocab `lm_head` (`K=3` acceptance jumped `57.6% → 94.0%`, `+36.3% tok/s`).
-4. **Move 37 R2 — Early-Stop Martingale Bayes `K_max=4` + GPU Sparse Candidate Extraction (`T > 0`):** Keeps `T=0.0` locked on zero-overhead single-CB `K=3` while running Wald-identity early-stop Bayes pruning up to `K_max=4` for stochastic decoding (`+11.3%` on `T=0.6`, `+14.3%` on `T=1.0`), 100% mathematically lossless via exact Leviathan/Chen rejection sampling.
-5. **Move 37 R2 — Lazy-Fused Multi-Stream `c4` `R*` (`K=2`) + Split `B<=4` vs `B=5..12` `_hi` Kernels:** Splitting `B=5..12` into dedicated `_hi` Metal kernels prevented register inflation in the `B<=4` single-stream hot path while accelerating batched `c4` MTP (`+15.5%` `c4 T=0.0`, `65.78 tok/s` sum-dec / `56.96 tok/s` agg-e2e on `c4 T=0.6`).
-6. **Move 37 R2 — Single-Pass FP16 Flash MLA Prefill + Zero-Spill `BN=32 BK=64` Dynamic `BM=32/64` MoE Prefill:** Dropped redundant `p_lo` staging in `mla_sdpa_mpp_pf`, tuned `BK=64` (`8 KiB` TG memory) dynamic `BM=32/64` MoE NAX and `M<=512 BM=64 / M>512 BM=128` dense NAX — pushing live HTTP prefill `+13.9%` (`649.9 → 740.2 tok/s` 4K, `629.6 → 715.5 tok/s` 16K).
-7. **8-Thread Parallel Exact Prefix Cache Restore:** Caches 78L MLA KV + 21L Indexer K + MTP KV, cutting 16K warm TTFT by `-22.7%` (`129.9 ms → 100.4 ms`, `230×` faster than cold 16K prefill).
+1. **Single-Bank / 3-Bank UltraFusion Residency (`~395.0 GiB < 480 GiB` maxWS):** Eliminates IOGPU eviction/re-wiring (`0.00 MB` swap growth on stock `iogpu.wired_limit_mb=0`), with 16-thread Direct-DMA (`F_NOCACHE`) safetensors loading and GPU first-touch page striping.
+2. **Single-CB Fused `Sync + Draft0..K-1 + 78L Verify` MTP + Full `154,880`-Vocab `lm_head`:** Lazily fuses the previous step's exact target MTP KV sync into Draft 0 inside one `MTL4CommandBuffer`, eliminating 65K OOV misses (`K=3` acceptance `57.6% → 94.0%`, `+36.3% tok/s`).
+3. **Move 37 R2 — Early-Stop Martingale Bayes `K_max=4` + Lazy-Fused Multi-Stream `R*` (`K=2`) + Split `_hi` Kernels:** Unbiased Leviathan/Chen stochastic speculative decoding (`T > 0`) and register-clean split `B<=4` vs `B=5..12` Metal kernels.
+4. **Move 37 R4 — `BM=128 BK=128` Padded `Ws[64×136]` Direct-Gather NAX MoE & Dense Q4 GEMMs (`metal/kernels_r4.metal`):**
+   - Padded `Ws[64×136]` threadgroup staging (zero bank conflicts), `0x4300` bitwise BF16 nibble dequantization, pre-barrier Q4 weight prefetching, and `execution_simdgroup` `16×32×16` NAX tiles (`q_b_proj` hits `121.2 TFLOPS`, `o_proj` hits `116.3 TFLOPS`, routed 256E MoE hits `106.5 TFLOPS`).
+   - Direct-gather `moe_pf_up_seg128_mlx4` reads `x_norm[sorted_tok[r]]` directly and computes in-register SwiGLU, eliminating `moe_pf_gather_x` (`-402 MB/layer`) and TG epilogue staging.
+   - 8-bit 256-bin byte-radix top-2048 selection (`mla_index_topk_r8`, 4 passes vs 8) + subblock `pos < 2048` skip (`-16%` to `-17%` indexer latency).
+5. **Move 37 R4 — Homogeneous `bf16×bf16` FlashMLA + Non-Absorbed Masked FlashMLA (`D=256+256`):**
+   - `mla_sdpa_mpp_pf_bf` switches PV from mixed `half×bfloat` to native homogeneous `bfloat×bfloat` NAX tiles with reversed row scheduling (`-19%` SDPA latency at 4K and `-20%` at 16K, `8/8` exact parity).
+   - For `L_kv <= 4352`, `mla_sdpa_dense_nax_256` runs non-absorbed masked FlashMLA (`D_qk=256, D_v=256`) with `BK=128` `mla_kv_proj_k/v` overlapped with `q_b_proj` and `mla_q_rope_inplace` on all 57 shared layers — cutting 4K SDPA FLOPs nearly in half with zero extra RAM (`pool_a` aliasing) and `8/8` exact parity.
+   - Balanced `2×8K` chunking (`max_batch=8448`) eliminates the 3rd chunk on 16K prompts (`16,504 = 2 × 8,252`).
+6. **Move 37 R4 — Native C++20 HTTP/SSE Server (`build/glm53-http`) + P-Core QoS Pinning:**
+   - Moves the entire HTTP/1.1 Keep-Alive + chunked SSE serving loop, batching scheduler, and O(1) ByteLevel BPE detokenizer (`src/bpe_detok.hpp`) into native C++20 with zero Python/GIL overhead during decode (retaining a lightweight `tokenizer_helper.py` sidecar strictly for one-time Jinja chat template rendering, plus full `GLM53_USE_PYTHON_SERVER=1` fallback to `server.py`).
+   - Dedicated C++ GPU worker thread pinned to `QOS_CLASS_USER_INTERACTIVE` + empirically validated `M0` (`15 ms` spin → kernel wait, winning sandwich A/B over pure wait, full spin, and adaptive tail) + emit-before-save & emit-before-prime deferred last-chunk MTP KV priming (`100%` bit-exact).
+   - Note on DFlash2: We evaluated public GLM-5.3 DFlash2 drafters (`incoai/GLM-5.3-DFlash2` `4.92 GB` BF16, `RedHatAI/GLM-5.3-speculator.dflash2-FP8` `2.12 GB` FP8, `AlayaNeW/GLM-5.3-DFlash2`). On a single M5 Ultra (`990.7 GB/s`), verifying an 8-token DFlash2 block reads `~12.74 GB` of distinct MoE experts (`~107 ms/step`) + `3–5 ms` draft + `2–5 GiB` extra RSS, losing to bundled 4-bit MTP (`~1.2 ms/draft`, `0` extra RAM, BF16 KV preserved) — independently confirmed by `@LazyLocalLLM` (`37.97` vs `47.19 tok/s`).
 
 ### Full Before / After Verified Benchmark Table
 
-| Metric | Control 0 (`mlx-lm 0.32.2`) | Move 37 R1 (`v1` Winner) | Move 37 R2 (Final Winner) | Gain vs Control 0 / R1 |
-| :--- | :---: | :---: | :---: | :---: |
-| **Cold Start (HTTP Ready)** | `33.36 s` (no HTTP) | `38.92 s` | **`39.0 s`** (`35.86 s` load) | Full HTTP + 32K KV + MTP |
-| **Peak RSS / Swap Growth** | `358.4 GiB` / `+1.3 MB` | `406.31 GiB` / `+0.00 MB` | **`406.31 GiB` / `+0.00 MB`** | **`0.00 MB` swap** |
-| **Golden Parity (Raw Probe)** | Reference | `5/5`, `16/16` AR, `16/16` MTP | **`5/5`, `16/16` AR, `16/16` MTP** | **100% Lossless** |
-| **`c1 T=0.0` (6 prompts, HTTP SSE)** | `26.24 tok/s` med | `49.65 med / 53.80 peak` | **`49.10 med / 52.37 peak`** | **`1.87×–2.00×` vs C0** |
-| **`c1 T=0.0` (Raw Probe MTP)** | `26.24 tok/s` | `57.82 tok/s` (`K=3`) | **`61.62 tok/s` (`K=4`)** | **`2.35×` vs C0 / `+6.6%` vs R1** |
-| **`c1 T=0.6` (Lossless Stochastic)** | — | `37.44 tok/s` | **`41.67 tok/s`** | **`+11.3%` vs R1** |
-| **`c1 T=1.0` (Lossless Stochastic)** | — | `44.10 tok/s` | **`50.39 tok/s`** | **`+14.3%` vs R1** |
-| **`c4 T=0.0` (4× SSE, sum-dec / agg-e2e)** | — | `55.41 / 48.16 tok/s` | **`64.00 / 51.74 tok/s`** | **`+15.5%` sum-dec vs R1** |
-| **`c4 T=0.6` (4× SSE, sum-dec / agg-e2e)** | — | — | **`65.78 / 56.96 tok/s`** | Multi-stream `R* K=2` |
-| **`4K` Cold Prefill (HTTP / Raw C++)** | `419.7 tok/s` | `649.9 / 694.1 tok/s` | **`740.2 / 776.4 tok/s`** | **`1.76×` vs C0 / `+13.9%` vs R1** |
-| **`4K` Warm Prefix Cache TTFT** | `10,090 ms` (cold) | `60.3 ms` | **`53.7 ms`** (`4,105/4,106` cached) | **`188×` vs C0 / `-10.9%` vs R1** |
-| **`16K` Cold Prefill (HTTP / Raw C++)** | — | `629.6 / 754.3 tok/s` | **`715.5 / 744.5 tok/s`** | **`+13.6%` HTTP vs R1** |
-| **`16K` Warm Prefix Cache TTFT** | — | `129.9 ms` | **`100.4 ms`** (`16,503` cached) | **`230×` vs cold / `-22.7%` vs R1** |
-| **`16K` Needle-in-a-Haystack (10/50/90%)** | `FAIL` (4K) | `3/3 PASS` | **`3/3 PASS`** | Verified |
-| **Thinking ON/OFF & Anthropic `/v1/messages`** | — | ALL PASS | **ALL PASS (NS + SSE)** | Verified |
-
----
-
-## How We Did It & Skills Used
-
-This engine was engineered and hill-climbed using a disciplined theoretical-roofline + noise-controlled A/B + ledger-tracked methodology powered by two open-source agent skills:
-
-- **[`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill)** — Computes hardware DRAM/FLOP theoretical ceilings first (`22.98 GB/tok` active ÷ `990.7 GB/s` = `43.1 tok/s` AR ceiling), captures an honest Control 0 + bit-exact golden reference before writing code, logs every experiment to a JSONL ledger, and enforces a strict live HTTP qualification gate (parity, `c1`, `c4`, `4K`/`16K` prefill, warm prefix cache, `3/3` 16K Needle, Thinking ON/OFF, Anthropic `/v1/messages`, and `0.00 MB` swap growth).
-- **[`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37)** ([Attention Heads](https://www.attentionheads.ai/move-37)) — Used between rounds to step back from incremental kernel tweaks and surface structural breakthroughs (Single-Bank 16 GiB UltraFusion Residency, Full-Vocab Single-CB Fused MTP, Martingale Bayes Early-Stop Pruner, Split `B<=4` vs `_hi` register-clean Metal kernels, and Zero-Spill `BK=64` NAX MoE tiling).
-
----
-
-## Self-Contained Recreation Prompt
-
-Want to verify or recreate this exact bare-metal Metal 4.1 engine from scratch on your own Apple M5 Ultra Mac Studio without trusting pre-written code? Paste this prompt into your coding agent (with `inference-optimisation-skill` and `move-37` installed):
-
-```text
-Build a 100% mathematically lossless, bare-metal C++20 / Objective-C++ / Metal 4.1 + NAX single-Mac inference engine (`glm53-4bit-metal`) for `GLM-5.3-4bit` (`GlmMoeDsaForCausalLM`: 78 layers = 3 Dense + 75 MoE 256E top-8, MLA 64H 512+64 interleaved RoPE, DSA sparse top-2048 indexer across 21 full / 57 shared layers, and 4-bit MTP) on a single 512 GB Apple M5 Ultra Mac Studio running stock `iogpu.wired_limit_mb=0`.
-
-Follow the `inference-optimisation-skill` and `move-37` playbooks strictly:
-1. First compute the exact DRAM roofline (`~23 GB/tok` active / `990.7 GB/s` = `~43.1 tok/s` pure AR) and capture an honest Control 0 + golden Top-5 & 16-token greedy parity reference with `mlx-lm`.
-2. Build a native Metal 4.1 (`xcrun -sdk macosx metal -std=metal4.1 -O3 -ffast-math`) engine + `libglm53_metal.dylib` + isolated `uv` FastAPI/uvicorn HTTP server supporting OpenAI `/v1/chat/completions` (SSE + non-stream, `enable_thinking`, `reasoning_effort`) and Anthropic `/v1/messages` (SSE + non-stream).
-3. Implement and A/B-verify these core optimizations while keeping `16/16` bit-exact parity (`AR == Control 0` and `AR == MTP`), `3/3` 16K Needle-in-a-Haystack, and `0.00 MB` swap growth:
-   - Single-Bank 16 GiB slab Metal 4 residency (`<480 GiB` maxWS) with 16-thread Direct-DMA (`F_NOCACHE`) safetensors loading and GPU first-touch page striping.
-   - Single-command-buffer fused `Sync + Draft0..K-1 + 78L Verify` MTP using the full `154,880`-vocab `lm_head` (avoiding 65K OOV misses).
-   - Zero-spill split `B<=4` vs `B=5..12` `_hi` Metal GEMV/MoE kernels (keeping `B<=4` register pressure minimal for `c1` while accelerating `c4`).
-   - Single-pass FP16 NAX Flash MLA prefill (`mla_sdpa_mpp_pf`) + zero-spill `BN=32 BK=64` (`8 KiB` TG mem) dynamic `BM=32/64` MoE NAX prefill + `M<=512 BM=64 / M>512 BM=128` dense NAX.
-   - Lossless `T>0` Leviathan/Chen speculative sampling with Early-Stop Martingale Bayes `K_max=4` on `c1` and Lazy-Fused Multi-Stream `R*` (`K=2`) on `c4`.
-   - 8-thread parallel exact prefix cache (78L MLA KV + 21L Indexer K + MTP KV).
-4. Record every experiment in a JSONL ledger and pass the full live HTTP qualification gate (`c1 T=0/0.6/1.0`, `c4 T=0/0.6`, `4K`/`16K` cold + warm prefill, `3/3` 16K Needle, Thinking ON/OFF, Anthropic NS+SSE, `0.00 MB` swap delta).
-```
+| Metric | Control 0 (`mlx-lm 0.32.2`) | Move 37 R2 | Move 37 R3 | Move 37 R4 (Final Winner) | Gain vs C0 / R3 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Cold Start (HTTP Ready)** | `33.36 s` (no HTTP) | `39.0 s` | `39 s` | **`39–41 s`** | Full native C++ HTTP + 32K KV + MTP |
+| **Peak RSS / Swap Growth** | `358.4 GiB` / `+1.3 MB` | `406.31 GiB` / `+0.00 MB` | `395.38 GiB` / `+0.00 MB` | **`395.02 GiB` / `+0.00 MB`** | **`-11.3 GiB` vs R2, `0.00 MB` swap** |
+| **Golden Parity (Raw Probe)** | Reference | `16/16` AR, `16/16` MTP | `16/16` AR, `16/16` MTP | **`16/16` AR, `16/16` MTP, `8/8` 4K** | **100% Lossless** |
+| **`c1 T=0.0` (6 prompts, HTTP SSE)** | `26.24 tok/s` med | `49.10 med / 52.37 peak` | `48.98 med / 51.50 peak` | **`49.08 med / 52.02 peak`** | **`1.87×–1.98×` vs C0**, TTFT `-19%` |
+| **`c1 T=0.0` (Raw Probe MTP)** | `26.24 tok/s` | `61.62 tok/s` (`K=4`) | `57.6–61.6 tok/s` | **`57.6–61.6 tok/s`** | **`2.35×` vs C0** |
+| **`c1 T=0.6` / `T=1.0` (Stochastic)** | — | `41.67 / 50.39 tok/s` | `39.6 / 48.0 tok/s` | **`37.3–39.6 / 44.7–50.2 tok/s`** | Unbiased Leviathan/Chen MTP |
+| **`c4 T=0.0` (4× SSE, sum / agg)** | — | `64.00 / 51.74 tok/s` | `70.15 / 56.04 tok/s` | **`73.02 / 58.60 tok/s`** | **`+4.1%` sum / `+4.6%` agg vs R3** |
+| **`c4 T=0.6` (4× SSE, sum / agg)** | — | `65.78 / 56.96 tok/s` | — | **`69.83–71.03 / 56.50 tok/s`** | **`+6.2%–8.0%` vs R2** |
+| **`4K` Cold Prefill (CLI `4096` / HTTP `4106`)** | `419.7 tok/s` | `776.4 / 740.2 tok/s` | `911.1 / 871.7 tok/s` | **`1,157.3 / 1,133.7–1,136.1 tok/s`** | **`2.76×` vs C0 / `+27%–30%` vs R3** |
+| **`4K` Warm Prefix Cache TTFT** | `10,090 ms` (cold) | `53.7 ms` | `44.4 ms` | **`43.5 ms`** (`4,105/4,106` cached) | **`232×` vs C0 / `-2.0%` vs R3** |
+| **`16K` Cold Prefill (CLI `16384` / HTTP `16504`)** | — | `744.5 / 715.5 tok/s` | `870.2 / 835.6 tok/s` | **`1,066.3 / 1,056.5 tok/s`** | **`+22.5%` CLI / `+26.4%` HTTP vs R3** |
+| **`16K` Warm Prefix Cache TTFT** | — | `100.4 ms` | `58.3 ms` | **`57.8 ms`** (`16,503` cached) | **`270×` vs cold / `-42.4%` vs R2** |
+| **`16K` Needle-in-a-Haystack (10/50/90%)** | `FAIL` (4K) | `3/3 PASS` | `3/3 PASS` | **`3/3 PASS` (+ `4K` PASS)** | Verified |
+| **Thinking ON/OFF & Anthropic `/v1/messages`** | — | ALL PASS | ALL PASS | **ALL PASS (NS + SSE)** | Verified |
 
 ---
 
@@ -112,30 +86,31 @@ Follow the `inference-optimisation-skill` and `move-37` playbooks strictly:
 ### 1. Prerequisites & Build
 
 ```bash
-# Build compiled Metal 4.1 library (.metallib) + C++20/ObjC++ shared library & test harness
-make -j8
+# Build native C++20/ObjC++ binaries (glm53-http, glm53-test, libglm53_metal.dylib)
+# Automatically builds build/glm53_4bit.metallib if full Xcode is installed, or falls back
+# cleanly to runtime Metal 4.1 .metal compilation on CommandLineTools-only Macs!
+make -j4
 
-# Create isolated Python virtual environment with uv
+# Create isolated Python virtual environment with uv (used by tokenizer_helper.py & qual_gate.py)
 uv sync
 ```
 
 ### 2. Start the Server
 
 ```bash
-# Start with start.sh (background daemon with health check)
-MODEL_DIR="$HOME/models/zhipu/GLM-5.3-4bit-MTP" ./start.sh start
+# Start native C++ HTTP/SSE server (default) with start.sh
+MODEL_DIR="$HOME/models/zhipu/GLM-5.3-4bit-MTP" ./start.sh start --port 8119 --max-ctx 32768 --slots 4
 ./start.sh status
 ./start.sh restart
 ./start.sh stop
 
-# Or pass CLI flags directly to start.sh or server.py
-./start.sh start --model "$HOME/models/zhipu/GLM-5.3-4bit-MTP" --port 8119 --max-ctx 32768 --slots 4
-uv run python server.py --model "$HOME/models/zhipu/GLM-5.3-4bit-MTP" --host 0.0.0.0 --port 8119
+# Optional fallback to legacy Python FastAPI server:
+GLM53_USE_PYTHON_SERVER=1 ./start.sh start --port 8119 --max-ctx 32768 --slots 4
 ```
 
 ### 3. CLI Flags & Environment Variables
 
-| CLI Flag (`server.py` / `start.sh`) | Environment Variable | Default | Description |
+| CLI Flag (`glm53-http` / `start.sh`) | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--model` / `--model-dir` | `MODEL_DIR` / `GLM53_MODEL` | `$HOME/models/zhipu/GLM-5.3-4bit-MTP` | Path to GLM-5.3-4bit(-MTP) model directory |
 | `--mtp-dir` | `MTP_DIR` / `GLM53_MTP_DIR` | *(auto-detect)* | Optional external 4-bit MTP directory |
@@ -144,13 +119,13 @@ uv run python server.py --model "$HOME/models/zhipu/GLM-5.3-4bit-MTP" --host 0.0
 | `--port` | `PORT` / `GLM53_PORT` | `8119` | HTTP listen port |
 | `--max-ctx` | `MAX_CTX` / `GLM53_MAX_CTX` | `32768` | Maximum KV cache length (`2048`–`131072`) |
 | `--slots` | `SLOTS` / `GLM53_SLOTS` | `4` | Maximum concurrent decode slots |
-| `--mtp-k` (`server.py`) | `GLM53_MTP_K` | `3` | Single-stream MTP draft depth (`0`–`6`) |
-| `--c4-mtp-k` (`server.py`) | `GLM53_C4_MTP_K` | `2` | Multi-stream batched MTP depth (`0`–`3`) |
-| `--bayes-prune` (`server.py`) | `GLM53_BAYES_PRUNE` | `2` | Bayes pruner mode (`0`=off, `1`=c1, `2`=c1+c4) |
-| `--single-bank` (`server.py`) | `GLM53_SINGLE_BANK` | `1` | `1`=single-bank 16 GiB slabs, `0`=3-bank split |
-| `--metallib` (`server.py`) | — | `build/glm53_4bit.metallib` | Explicit path to compiled `.metallib` |
-| — | `GLM53_NO_MTP` | `0` | Set `1` to disable MTP (pure AR) |
-| — | `GLM53_DRAFT_FULL` | `1` | `1`=full `154,880`-vocab MTP `lm_head` |
+| `--metallib` | — | `build/glm53_4bit.metallib` or `metal/kernels_glm53_4bit.metal` | Compiled `.metallib` or runtime `.metal` source |
+| — | `GLM53_MTP_K` | `3` | Single-stream MTP draft depth (`0`–`6`) |
+| — | `GLM53_C4_MTP_K` | `2` | Multi-stream batched MTP depth (`0`–`3`) |
+| — | `GLM53_BAYES_PRUNE` | `2` | Bayes pruner mode (`0`=off, `1`=c1, `2`=c1+c4) |
+| — | `GLM53_R4_NONABS` | `1` | `1`=Non-Absorbed Masked FlashMLA for `L_kv<=4352` |
+| — | `GLM53_R4_SDPA` | `1` | Absorbed FlashMLA PV mode (`0`=half×bf, `1`=bf×bf, `2`=fp16×fp16) |
+| — | `GLM53_USE_PYTHON_SERVER` | `0` | Set `1` to run legacy `server.py` instead of `build/glm53-http` |
 | — | `GLM53_LOAD_THREADS` | `16` | Direct-DMA loader thread count |
 
 ---
@@ -187,12 +162,27 @@ curl http://127.0.0.1:8119/v1/messages \
 ### Native Parity & Qualification Tests
 
 ```bash
-# Run native C++ golden parity + speed sweep
-./build/glm53-test "$HOME/models/zhipu/GLM-5.3-4bit-MTP" build/glm53_4bit.metallib parity
+# Run native C++ golden parity + 4K/16K non-absorbed verification
+./build/glm53-test "$HOME/models/zhipu/GLM-5.3-4bit-MTP" metal/kernels_glm53_4bit.metal r4ab3
 
 # Run full live HTTP qualification gate against a running server
 uv run python qual_gate.py http://127.0.0.1:8119 /tmp/glm53_qual.json
 ```
+
+---
+
+## Acknowledgements & Credits
+
+Move 37 R4 directly builds upon, adapts, and benchmarks against pioneering open-source Apple Silicon / Metal 4.1 + NAX research from the community:
+
+- **`@LazyLocalLLM` (Loaf)** — [X post (1M-context BF16 KV & M5 Ultra benchmarks)](https://x.com/LazyLocalLLM/status/2131403134408991219) and verified GitHub repository [`LazyLocalLLM/glm53-m5-ultra`](https://github.com/LazyLocalLLM/glm53-m5-ultra) (`engine/opt-v8b.patch`): inspired our `BM=128 BK=128` padded `Ws[64×136]` threadgroup layout, `0x4300` bitwise BF16 nibble dequantization, direct-gather MoE FFN with in-register SwiGLU (`moe_pf_up_seg128_mlx4` / `moe_pf_dn_seg128_mlx4`), 8-bit 256-bin byte-radix top-k selection (`mla_index_topk_r8`), and independent empirical validation that native MTP outperforms DFlash2 on single-Mac M5 Ultra (`47.19` vs `37.97 tok/s`).
+- **`@u1tra_instinct` (`drowzeys`)** — Verified GitHub repository [`drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit`](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit): upstream Apple M5 Ultra full GLM-5.3 MLX 4-bit Metal/TensorFold kernels that `@LazyLocalLLM`'s patches built on.
+- **`@ashxhart` (Ash Hart) & TensorFold contributors** — TensorFold Apple Silicon Metal engine architecture underlying the upstream M5 Ultra GLM-5.3 work.
+- **`@VTX_727` (Ultima Forge)** — [X post (`1,145.4 tok/s` 4K MLX4 prefill benchmark)](https://x.com/VTX_727/status/2129959061118468563) and [parent video post](https://x.com/VTX_727/status/2129957474665128219): set the `1,145.4 tok/s` 4K MLX4 prefill target and surfaced query-panel MLA traversal, barrier wave-slicing, and combine/RMS optimization ideas.
+- **`@BobClawblaw`** — [X post](https://x.com/BobClawblaw/status/2128835952944546271): motivated our quantitative and empirical evaluation of DFlash2 speculative drafting vs native 4-bit MTP on GLM-5.3.
+- **Inco AI, RedHatAI, AlayaNeW & DFlash2 Authors** — Public full-model GLM-5.3 DFlash2 drafters evaluated in our single-Mac roofline audit ([`incoai/GLM-5.3-DFlash2`](https://huggingface.co/incoai/GLM-5.3-DFlash2), [`RedHatAI/GLM-5.3-speculator.dflash2-FP8`](https://huggingface.co/RedHatAI/GLM-5.3-speculator.dflash2-FP8), [`AlayaNeW/GLM-5.3-DFlash2`](https://huggingface.co/AlayaNeW/GLM-5.3-DFlash2)).
+- **Zhipu / Z.ai & `mlx-community`** — Base [`zai-org/GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3) model architecture and [`mlx-community/GLM-5.3-4bit`](https://huggingface.co/mlx-community/GLM-5.3-4bit) affine 4-bit MLX checkpoint format.
+- **Methodology & Skills** — [`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) (`@0xSero` / Sybil Solutions) and [`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37) ([DannyMac180 / Attention Heads](https://www.attentionheads.ai/move-37)).
 
 ---
 

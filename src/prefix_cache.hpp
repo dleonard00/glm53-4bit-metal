@@ -1,77 +1,123 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <list>
 #include <vector>
+#include "metal_bridge.h"
 
 namespace glm53 {
 
-// Exact Prefix Cache for GLM-5.3-4bit (78 MLA KV layers + 21 Full Indexer K layers + MTP KV/Idx + last h_norm)
-// Stores compact host-side byte snapshots of prefix tokens up to max_bytes (default 8 GiB on 512 GiB M5 Ultra).
-struct PrefixEntry {
+// Move 37 R3: Lazy GPU-Resident Prefix Cache Pool (2 LRU slots, ~1.84 GiB/slot -> ~3.68 GiB max, 0 GiB at startup!)
+// Uses single-CB GPU DMA blits (mm_enc_copy_buf at ~750 GB/s -> ~2ms for 16K vs ~45ms CPU memcpy + page-faults!)
+struct GpuPrefixSlot {
+    bool valid = false;
+    uint64_t lru_tick = 0;
     std::vector<int32_t> tokens;
-    uint32_t n_tok = 0; // number of tokens whose KV is cached (typically prompt_len - 1)
-    uint32_t n_mtp = 0; // number of MTP positions cached (typically n_tok - 1 when n_tok >= 1)
-    std::vector<uint8_t> kv_data;   // [n_kv_layers, n_tok, 576 * 2]
-    std::vector<uint8_t> idx_data;  // [n_idx_layers, n_tok, 128 * 2]
-    std::vector<uint8_t> last_h;    // [6144 * 2] BF16 (normed hidden at n_tok - 1 for MTP sync)
-    size_t total_bytes = 0;
+    uint32_t n_tok = 0;
+    uint32_t n_mtp = 0;
+    size_t kv_base_off = 0;   // byte offset into pool_buf for n_kv layers
+    size_t idx_base_off = 0;  // byte offset into pool_buf for n_idx layers
+    std::vector<uint8_t> last_h; // [H * 2] BF16
 };
 
 class PrefixCache {
 public:
-    explicit PrefixCache(size_t max_bytes = 4ull * 1024ull * 1024ull * 1024ull)
-        : max_bytes_(max_bytes) {}
+    static constexpr uint32_t NUM_SLOTS = 2;
 
-    // Find longest cached prefix strictly shorter than tokens.size() (leaving >=1 token to re-eval logits)
-    const PrefixEntry* match(const int32_t* tokens, size_t len, uint32_t& out_match_len) {
+    ~PrefixCache() { release(nullptr); }
+
+    void configure(uint32_t n_kv, uint32_t n_idx, uint32_t max_tok_per_slot = 19000u) {
+        n_kv_ = n_kv;
+        n_idx_ = n_idx;
+        max_tok_ = max_tok_per_slot;
+        kv_layer_stride_ = (size_t)max_tok_ * 576ull * 2ull;
+        idx_layer_stride_ = (size_t)max_tok_ * 128ull * 2ull;
+        slot_bytes_ = ((size_t)n_kv_ * kv_layer_stride_ + (size_t)n_idx_ * idx_layer_stride_ + 4095ull) & ~4095ull;
+        slots_.assign(NUM_SLOTS, GpuPrefixSlot{});
+        for (uint32_t i = 0; i < NUM_SLOTS; ++i) {
+            slots_[i].kv_base_off = (size_t)i * slot_bytes_;
+            slots_[i].idx_base_off = (size_t)i * slot_bytes_ + (size_t)n_kv_ * kv_layer_stride_;
+        }
+    }
+
+    bool ensure_allocated(MMContext* ctx) {
+        if (pool_buf_) return true;
+        if (!ctx || slot_bytes_ == 0) return false;
+        size_t total = (size_t)NUM_SLOTS * slot_bytes_;
+        pool_buf_ = mm_buf_alloc(ctx, total);
+        if (!pool_buf_) return false;
+        mm_residency_commit(ctx);
+        fprintf(stderr, "[prefix_cache] Lazy GPU pool allocated: %.2f GiB (%u slots x max %u toks)\n",
+                total / 1073741824.0, NUM_SLOTS, max_tok_);
+        return true;
+    }
+
+    void release(MMContext* ctx) {
+        if (pool_buf_ && ctx) {
+            mm_buf_free(ctx, pool_buf_);
+        }
+        pool_buf_ = nullptr;
+        slots_.clear();
+    }
+
+    const GpuPrefixSlot* match(const int32_t* tokens, size_t len, uint32_t& out_match_len) {
         out_match_len = 0;
-        if (len < 2) return nullptr;
-        auto best_it = lru_.end();
+        if (!pool_buf_ || len < 2) return nullptr;
+        int best = -1;
         uint32_t best_len = 0;
-        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
-            uint32_t max_cmp = (uint32_t)std::min((size_t)it->n_tok, len - 1);
+        for (uint32_t i = 0; i < slots_.size(); ++i) {
+            const auto& sl = slots_[i];
+            if (!sl.valid || sl.n_tok == 0) continue;
+            uint32_t max_cmp = (uint32_t)std::min((size_t)sl.n_tok, len - 1);
             if (max_cmp <= best_len) continue;
             uint32_t m = 0;
-            while (m < max_cmp && it->tokens[m] == tokens[m]) ++m;
-            if (m == it->n_tok && m > best_len) {
+            while (m < max_cmp && sl.tokens[m] == tokens[m]) ++m;
+            if (m == sl.n_tok && m > best_len) {
                 best_len = m;
-                best_it = it;
+                best = (int)i;
             }
         }
-        if (best_it == lru_.end() || best_len == 0) return nullptr;
-        // Move to front of LRU
-        if (best_it != lru_.begin()) lru_.splice(lru_.begin(), lru_, best_it);
+        if (best < 0) return nullptr;
+        slots_[best].lru_tick = ++tick_;
         out_match_len = best_len;
-        return &(*lru_.begin());
+        return &slots_[best];
     }
 
-    void insert(PrefixEntry&& entry) {
-        entry.total_bytes = entry.kv_data.size() + entry.idx_data.size() + entry.last_h.size();
-        if (entry.total_bytes > max_bytes_) return;
-        // Remove duplicate exact key if present
-        for (auto it = lru_.begin(); it != lru_.end(); ++it) {
-            if (it->n_tok == entry.n_tok && it->tokens == entry.tokens) {
-                used_bytes_ -= it->total_bytes;
-                lru_.erase(it);
-                break;
+    // Pick slot for saving (reuse exact duplicate, else empty slot, else LRU slot)
+    GpuPrefixSlot* acquire_slot(const int32_t* tokens, uint32_t n_tok) {
+        if (n_tok == 0 || n_tok > max_tok_ || slots_.empty()) return nullptr;
+        for (auto& sl : slots_) {
+            if (sl.valid && sl.n_tok == n_tok &&
+                std::memcmp(sl.tokens.data(), tokens, (size_t)n_tok * sizeof(int32_t)) == 0) {
+                sl.lru_tick = ++tick_;
+                return &sl;
             }
         }
-        while (!lru_.empty() && used_bytes_ + entry.total_bytes > max_bytes_) {
-            used_bytes_ -= lru_.back().total_bytes;
-            lru_.pop_back();
+        int pick = 0;
+        uint64_t best_tick = UINT64_MAX;
+        for (uint32_t i = 0; i < slots_.size(); ++i) {
+            if (!slots_[i].valid) { pick = (int)i; break; }
+            if (slots_[i].lru_tick < best_tick) { best_tick = slots_[i].lru_tick; pick = (int)i; }
         }
-        used_bytes_ += entry.total_bytes;
-        lru_.push_front(std::move(entry));
+        slots_[pick].lru_tick = ++tick_;
+        return &slots_[pick];
     }
 
-    size_t num_entries() const { return lru_.size(); }
-    size_t used_bytes() const { return used_bytes_; }
+    MMBuffer* pool_buf() const { return pool_buf_; }
+    size_t kv_layer_stride() const { return kv_layer_stride_; }
+    size_t idx_layer_stride() const { return idx_layer_stride_; }
+    uint32_t max_tok() const { return max_tok_; }
 
 private:
-    size_t max_bytes_;
-    size_t used_bytes_ = 0;
-    std::list<PrefixEntry> lru_;
+    MMBuffer* pool_buf_ = nullptr;
+    uint32_t n_kv_ = 0;
+    uint32_t n_idx_ = 0;
+    uint32_t max_tok_ = 19000u;
+    size_t kv_layer_stride_ = 0;
+    size_t idx_layer_stride_ = 0;
+    size_t slot_bytes_ = 0;
+    uint64_t tick_ = 0;
+    std::vector<GpuPrefixSlot> slots_;
 };
 
 } // namespace glm53

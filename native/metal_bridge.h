@@ -99,6 +99,8 @@ uint64_t mm_cmd_submit_async(MMContext* ctx);
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket);
 // Pin thread/process to Apple Silicon USER_INTERACTIVE QoS (prevents background/SSH E-core throttling)
 void mm_set_qos_interactive(void);
+// Spin mode: 0=legacy 15ms head-spin, 1=pure kernel wait, 2=full P-core DVFS spin (<=150ms), 3=adaptive tail P-core spin
+void mm_set_spin_mode(int mode);
 
 #ifdef __cplusplus
 }

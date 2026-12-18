@@ -6,6 +6,17 @@ PORT="${PORT:-${GLM53_PORT:-8119}}"
 HOST="${HOST:-${GLM53_HOST:-0.0.0.0}}"
 MAX_CTX="${MAX_CTX:-${GLM53_MAX_CTX:-32768}}"
 SLOTS="${SLOTS:-${GLM53_SLOTS:-4}}"
+if [[ -z "${MODEL_DIR:-}" && -z "${GLM53_MODEL:-}" ]]; then
+    for cand in \
+        "/Users/Shared/ai/models/zhipu/GLM-5.3-4bit-MTP" \
+        "$HOME/apps/ai/models/zhipu/GLM-5.3-4bit-MTP" \
+        "$HOME/models/zhipu/GLM-5.3-4bit-MTP"; do
+        if [[ -d "$cand" ]]; then
+            MODEL_DIR="$cand"
+            break
+        fi
+    done
+fi
 MODEL_DIR="${MODEL_DIR:-${GLM53_MODEL:-$HOME/models/zhipu/GLM-5.3-4bit-MTP}}"
 MODEL_NAME="${MODEL_NAME:-${GLM53_MODEL_NAME:-GLM-5.3-4bit}}"
 MTP_DIR="${MTP_DIR:-${GLM53_MTP_DIR:-}}"
@@ -13,7 +24,7 @@ PID_FILE="$DIR/server.pid"
 LOG_FILE="$DIR/server.log"
 
 export GLM53_MTP_K="${GLM53_MTP_K:-3}"
-export GLM53_C4_MTP_K="${GLM53_C4_MTP_K:-2}"
+export GLM53_C4_MTP_K="${GLM53_C4_MTP_K:-3}"
 export GLM53_BAYES_PRUNE="${GLM53_BAYES_PRUNE:-2}"
 
 usage() {
@@ -91,17 +102,29 @@ do_start() {
         echo "Creating .venv with uv..."
         (cd "$DIR" && uv sync)
     fi
-    if [[ ! -f "$DIR/build/libglm53_metal.dylib" || ! -f "$DIR/build/glm53_4bit.metallib" ]]; then
-        (cd "$DIR" && make -j8)
+    if [[ ! -x "$DIR/build/glm53-http" ]]; then
+        (cd "$DIR" && make binaries -j4)
     fi
-    nohup "$DIR/.venv/bin/python" "$DIR/server.py" \
-        --model "$MODEL_DIR" \
-        --model-name "$MODEL_NAME" \
-        --host "$HOST" \
-        --port "$PORT" \
-        --max-ctx "$MAX_CTX" \
-        --slots "$SLOTS" \
-        > "$LOG_FILE" 2>&1 &
+    if [[ "${GLM53_USE_PYTHON_SERVER:-0}" == "1" ]]; then
+        nohup "$DIR/.venv/bin/python" "$DIR/server.py" \
+            --model "$MODEL_DIR" \
+            --model-name "$MODEL_NAME" \
+            --host "$HOST" \
+            --port "$PORT" \
+            --max-ctx "$MAX_CTX" \
+            --slots "$SLOTS" \
+            > "$LOG_FILE" 2>&1 &
+    else
+        nohup "$DIR/build/glm53-http" \
+            --repo-dir "$DIR" \
+            --model "$MODEL_DIR" \
+            --model-name "$MODEL_NAME" \
+            --host "$HOST" \
+            --port "$PORT" \
+            --max-ctx "$MAX_CTX" \
+            --slots "$SLOTS" \
+            > "$LOG_FILE" 2>&1 &
+    fi
     echo $! > "$PID_FILE"
     echo "Starting glm53-4bit-metal (PID $!, port $PORT, model=$MODEL_DIR)..."
     for _ in $(seq 1 180); do

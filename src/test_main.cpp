@@ -90,6 +90,288 @@ int main(int argc, char** argv) {
 
     if (mode == "parity") return 0;
 
+    if (mode == "w2prof") {
+        printf("\n=== WAVE 2B+3 DECODE, SPLIT-K NAX, C4 K=3 & GPU PREFIX CACHE A/B ===\n");
+        for (uint32_t mmin : {17u, 5u}) {
+            eng.ecfg.nax_m16_min = mmin;
+            printf("--- NAX_M16_MIN=%u (Split-K SK=4/8 on long-K) ---\n", mmin);
+            eng.profile_layer(6, 4, 100);
+            eng.profile_layer(6, 5, 100);
+            eng.profile_layer(6, 8, 100);
+            eng.profile_layer(6, 12, 100);
+            eng.profile_layer(6, 16, 100);
+        }
+        eng.ecfg.nax_m16_min = 5u;
+        eng.profile_layer(6, 4096, 4096);
+        SampleParams sp; sp.temperature = 0.0f;
+        printf("\n=== c1 Decode Sweep (128 tok, T=0.0 & T=0.6) ===\n");
+        for (int k : {0, 3, 4}) {
+            eng.stats = StepStats{};
+            eng.prefill(0, raw_prompt, 10, sp);
+            double t0 = now_s();
+            int gen = 0;
+            while (gen < 128) {
+                int32_t buf[8];
+                int n = eng.decode_step_mtp(0, buf, 128 - gen, k);
+                if (n <= 0) break;
+                gen += n;
+            }
+            double dt = now_s() - t0;
+            double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+            double e_per_step = eng.stats.total_steps ? ((double)gen / eng.stats.total_steps) : 1.0;
+            printf("  T=0.0 K=%d: %.2f tok/s (%.2fs, %d tok, %.2f tok/step, accept=%.1f%%)\n",
+                   k, gen / dt, dt, gen, e_per_step, acc);
+        }
+        {
+            SampleParams sp06; sp06.temperature = 0.6f; sp06.seed = 12345;
+            eng.stats = StepStats{};
+            eng.prefill(0, raw_prompt, 10, sp06);
+            double t0 = now_s();
+            int gen = 0;
+            while (gen < 128) {
+                int32_t buf[8];
+                int n = eng.decode_step_mtp(0, buf, 128 - gen, -1);
+                if (n <= 0) break;
+                gen += n;
+            }
+            double dt = now_s() - t0;
+            double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+            double e_per_step = eng.stats.total_steps ? ((double)gen / eng.stats.total_steps) : 1.0;
+            printf("  T=0.6 Bay: %.2f tok/s (%.2fs, %d tok, %.2f tok/step, accept=%.1f%%)\n",
+                   gen / dt, dt, gen, e_per_step, acc);
+        }
+        printf("\n=== c4 Concurrent Sweep (32 steps, diverse prompts!) ===\n");
+        const int32_t p0[] = {3838, 374, 220, 99419, 353, 220, 99619, 30, 21754, 25};
+        const int32_t p1[] = {10445, 264, 4947, 13027, 4195, 315, 79565, 1667, 5047, 13};
+        const int32_t p2[] = {849, 21435, 1246, 8162, 23244, 38126, 4944, 323, 14658, 13};
+        const int32_t p3[] = {2028, 374, 264, 5977, 1023, 1419, 304, 15249, 389, 1495, 13};
+        const int32_t* ps4[4] = {p0, p1, p2, p3};
+        const uint32_t pl4[4] = {10, 10, 10, 11};
+        uint32_t slots[4] = {0, 1, 2, 3};
+        for (int m : {0, 1, 2}) {
+            eng.ecfg.bayes_prune_mode = (m == 0) ? 0 : 2;
+            eng.ecfg.c4_mtp_k = (m == 0) ? 0 : ((m == 1) ? 2 : 3);
+            for (uint32_t s = 0; s < 4; ++s) eng.prefill(s, ps4[s], pl4[s], sp);
+            eng.stats = StepStats{};
+            double tm0 = now_s();
+            int total_t = 0;
+            int32_t out4[4][4]; int cnts[4];
+            for (int step = 0; step < 32; ++step) {
+                if (m == 0) {
+                    int32_t o[4]; eng.decode_batch_ar(slots, 4, o);
+                    total_t += 4;
+                } else {
+                    eng.decode_batch_mtp_bayes(slots, 4, out4, cnts);
+                    for (int s = 0; s < 4; ++s) total_t += cnts[s];
+                }
+            }
+            double dtm = now_s() - tm0;
+            double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+            printf("  c4 diverse %s: %.2f agg tok/s (%.2f/s, %d tok in %.2fs, acc=%.1f%%)\n",
+                   m == 0 ? "AR       " : (m == 1 ? "Bayes K=2" : "Bayes K=3"),
+                   total_t / dtm, (total_t / 4.0) / dtm, total_t, dtm, acc);
+        }
+        return 0;
+    }
+
+    if (mode == "spinab") {
+        printf("\n=== WAVE 2: P-CORE DVFS SPIN-PINNING A/B + 4106/16504 PREFILL CHECK ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        const int32_t p0[] = {3838, 374, 220, 99419, 353, 220, 99619, 30, 21754, 25};
+        const int32_t p1[] = {10445, 264, 4947, 13027, 4195, 315, 79565, 1667, 5047, 13};
+        const int32_t p2[] = {849, 21435, 1246, 8162, 23244, 38126, 4944, 323, 14658, 13};
+        const int32_t p3[] = {2028, 374, 264, 5977, 1023, 1419, 304, 15249, 389, 1495, 13};
+        const int32_t* ps4[4] = {p0, p1, p2, p3};
+        const uint32_t pl4[4] = {10, 10, 10, 11};
+        uint32_t slots[4] = {0, 1, 2, 3};
+
+        const char* mnames[] = {"M0_legacy15ms", "M1_pure_wait ", "M2_full_spin ", "M3_adapt_tail"};
+        int seq[] = {0, 1, 2, 3, 0};
+        for (int sm : seq) {
+            mm_set_spin_mode(sm);
+            // c1 K=3 greedy (128 tok)
+            eng.stats = StepStats{};
+            eng.prefill(0, raw_prompt, 10, sp);
+            double t0 = now_s();
+            int gen = 0;
+            while (gen < 128) {
+                int32_t buf[8];
+                int n = eng.decode_step_mtp(0, buf, 128 - gen, 3);
+                if (n <= 0) break;
+                gen += n;
+            }
+            double dt1 = now_s() - t0;
+            // c4 diverse Bayes K=3 (24 steps)
+            eng.ecfg.bayes_prune_mode = 2;
+            eng.ecfg.c4_mtp_k = 3;
+            for (uint32_t s = 0; s < 4; ++s) eng.prefill(s, ps4[s], pl4[s], sp);
+            eng.stats = StepStats{};
+            double t4 = now_s();
+            int tot4 = 0;
+            int32_t out4[4][4]; int cnts[4];
+            for (int step = 0; step < 24; ++step) {
+                eng.decode_batch_mtp_bayes(slots, 4, out4, cnts);
+                for (int s = 0; s < 4; ++s) tot4 += cnts[s];
+            }
+            double dt4 = now_s() - t4;
+            printf("  [%s] c1(K=3)=%.2f tok/s (%.2fs) | c4(div K=3)=%.2f agg tok/s (%.2fs, %d tok)\n",
+                   mnames[sm], gen / dt1, dt1, tot4 / dt4, dt4, tot4);
+        }
+
+        // Verify exact qual_gate prompt lengths: 4106 (1-chunk non-abs!) and 16504 (2-chunk balanced 8252x2!)
+        mm_set_spin_mode(3);
+        for (uint32_t plen : {4106u, 16504u}) {
+            std::vector<int32_t> p(plen);
+            for (uint32_t i = 0; i < plen; ++i) p[i] = raw_prompt[i % 10];
+            double t0 = now_s();
+            eng.prefill(0, p.data(), plen, sp);
+            double dt = now_s() - t0;
+            printf("  [%u tok Cold] %.1f tok/s (%.2fs)\n", plen, plen / dt, dt);
+        }
+        return 0;
+    }
+
+    if (mode == "r4ab3") {
+        printf("\n=== WAVE 1.5B: NON-ABSORBED MASKED FLASHMLA (4K) + CHUNK 8192 (16K) + PARITY ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = raw_prompt[i % 10];
+
+        // Control: Absorbed R4 (SDPA_MODE=1 bf*bf)
+        eng.ecfg.r4_non_abs = false;
+        eng.ecfg.r4_sdpa_mode = 1;
+        printf("\n--- Control: Absorbed R4 (bf*bf) ---\n");
+        eng.profile_layer(6, 4096, 0);
+        double t_abs4 = now_s();
+        int32_t a0 = eng.prefill(0, p4k.data(), 4096, sp);
+        t_abs4 = now_s() - t_abs4;
+        std::vector<int32_t> ref4 = {a0};
+        for (int i = 1; i < 8; ++i) ref4.push_back(eng.decode_step_ar(0));
+        printf("  [4K Absorbed R4] %.1f tok/s (%.2fs) | toks=[", 4096.0 / t_abs4, t_abs4);
+        for (int i = 0; i < 8; ++i) printf("%d%s", ref4[i], i < 7 ? ", " : "");
+        printf("]\n");
+
+        // Candidate: Non-Absorbed Masked FlashMLA (D=256+256)
+        eng.ecfg.r4_non_abs = true;
+        printf("\n--- Candidate: Non-Absorbed Masked FlashMLA (D=256+256) ---\n");
+        eng.profile_layer(6, 4096, 0);
+        double t_na4 = now_s();
+        int32_t n0 = eng.prefill(0, p4k.data(), 4096, sp);
+        t_na4 = now_s() - t_na4;
+        std::vector<int32_t> got4 = {n0};
+        for (int i = 1; i < 8; ++i) got4.push_back(eng.decode_step_ar(0));
+        int pm = 0;
+        for (int i = 0; i < 8; ++i) if (got4[i] == ref4[i]) pm++;
+        printf("  [4K Non-Abs R4]  %.1f tok/s (%.2fs) | parity=%d/8 [", 4096.0 / t_na4, t_na4, pm);
+        for (int i = 0; i < 8; ++i) printf("%d%s", got4[i], i < 7 ? ", " : "");
+        printf("]\n");
+
+        // 16K Cold with max_batch=8192 (2 chunks of 8192, absorbed bf*bf!)
+        std::vector<int32_t> p16k(16384);
+        for (uint32_t i = 0; i < 16384; ++i) p16k[i] = raw_prompt[i % 10];
+        double t16_8k = now_s();
+        int32_t t16_a = eng.prefill(0, p16k.data(), 16384, sp);
+        t16_8k = now_s() - t16_8k;
+        printf("\n  [16K 2x8192 R4 bf*bf] %.1f tok/s (%.2fs) | tok0=%d\n", 16384.0 / t16_8k, t16_8k, t16_a);
+        return 0;
+    }
+
+    if (mode == "r4ab2") {
+        printf("\n=== WAVE 1.5A: M-OUTER MOE + TOPK_R8 + SDPA PV (BF vs FP16) + 4K PARITY ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = raw_prompt[i % 10];
+        // Reference R3 4K tokens
+        eng.ecfg.r4_dense = eng.ecfg.r4_mla_proj = eng.ecfg.r4_idx = eng.ecfg.r4_moe = false;
+        eng.ecfg.r4_sdpa_mode = 0;
+        int32_t r3_t0 = eng.prefill(0, p4k.data(), 4096, sp);
+        std::vector<int32_t> r3_toks = {r3_t0};
+        for (int i = 1; i < 8; ++i) r3_toks.push_back(eng.decode_step_ar(0));
+
+        eng.ecfg.r4_dense = eng.ecfg.r4_mla_proj = eng.ecfg.r4_idx = eng.ecfg.r4_moe = true;
+        for (int sm : {0, 1, 2}) {
+            eng.ecfg.r4_sdpa_mode = sm;
+            printf("\n--- R4 (m-outer MoE, topk_r8) + SDPA_MODE=%d (%s) ---\n",
+                   sm, sm == 0 ? "half*bf" : (sm == 1 ? "bf*bf" : "fp16*fp16"));
+            eng.profile_layer(6, 4096, 0);
+            eng.profile_layer(6, 4096, 4096);
+            double t0 = now_s();
+            int32_t t_first = eng.prefill(0, p4k.data(), 4096, sp);
+            double dt4 = now_s() - t0;
+            std::vector<int32_t> got = {t_first};
+            for (int i = 1; i < 8; ++i) got.push_back(eng.decode_step_ar(0));
+            int pm = 0;
+            for (int i = 0; i < 8; ++i) if (got[i] == r3_toks[i]) pm++;
+            printf("  [4K SDPA=%d] %.1f tok/s (%.2fs) | parity=%d/8\n", sm, 4096.0 / dt4, dt4, pm);
+        }
+        // Test 16K with best sdpa mode (also check chunk=8192 if max_batch==8192)
+        eng.ecfg.r4_sdpa_mode = 2;
+        std::vector<int32_t> p16k(16384);
+        for (uint32_t i = 0; i < 16384; ++i) p16k[i] = raw_prompt[i % 10];
+        double t16 = now_s();
+        eng.prefill(0, p16k.data(), 16384, sp);
+        t16 = now_s() - t16;
+        printf("\n  [16K max_batch=%u SDPA=2] %.1f tok/s (%.2fs)\n", eng.ecfg.max_batch, 16384.0 / t16, t16);
+        return 0;
+    }
+
+    if (mode == "r4ab") {
+        printf("\n=== WAVE 1 R4 PREFILL A/B + 4K PARITY ===\n");
+        auto set_flags = [&](bool d, bool m, bool idx, bool moe) {
+            eng.ecfg.r4_dense = d; eng.ecfg.r4_mla_proj = m; eng.ecfg.r4_idx = idx; eng.ecfg.r4_moe = moe;
+        };
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = raw_prompt[i % 10];
+
+        set_flags(false, false, false, false);
+        double t_r3_4k = now_s();
+        int32_t r3_t0 = eng.prefill(0, p4k.data(), 4096, sp);
+        t_r3_4k = now_s() - t_r3_4k;
+        std::vector<int32_t> r3_toks = {r3_t0};
+        for (int i = 1; i < 8; ++i) r3_toks.push_back(eng.decode_step_ar(0));
+        printf("  [4K Control R3] %.1f tok/s (%.2fs) | first 8 toks: [", 4096.0 / t_r3_4k, t_r3_4k);
+        for (int i = 0; i < 8; ++i) printf("%d%s", r3_toks[i], i < 7 ? ", " : "");
+        printf("]\n");
+
+        printf("\n--- Layer 6 B=4096 Ablation ---\n");
+        struct Cfg { const char* name; bool d, m, i, moe; };
+        Cfg cfgs[] = {
+            {"Ctrl0 (R3)        ", false, false, false, false},
+            {"+R4 Dense         ", true,  false, false, false},
+            {"+R4 Dense+MLA     ", true,  true,  false, false},
+            {"+R4 Dense+MLA+Idx ", true,  true,  true,  false},
+            {"+R4 ALL (+MoE)    ", true,  true,  true,  true },
+            {"Ctrl1 (R3)        ", false, false, false, false},
+        };
+        for (auto& c : cfgs) {
+            set_flags(c.d, c.m, c.i, c.moe);
+            printf("  >> %s\n", c.name);
+            eng.profile_layer(6, 4096, 0);
+            eng.profile_layer(6, 4096, 4096);
+        }
+
+        set_flags(true, true, true, true);
+        double t_r4_4k = now_s();
+        int32_t r4_t0 = eng.prefill(0, p4k.data(), 4096, sp);
+        t_r4_4k = now_s() - t_r4_4k;
+        std::vector<int32_t> r4_toks = {r4_t0};
+        for (int i = 1; i < 8; ++i) r4_toks.push_back(eng.decode_step_ar(0));
+        int pm = 0;
+        for (int i = 0; i < 8; ++i) if (r4_toks[i] == r3_toks[i]) pm++;
+        printf("\n  [4K R4 ALL] %.1f tok/s (%.2fs) | parity=%d/8 [", 4096.0 / t_r4_4k, t_r4_4k, pm);
+        for (int i = 0; i < 8; ++i) printf("%d%s", r4_toks[i], i < 7 ? ", " : "");
+        printf("]\n");
+
+        std::vector<int32_t> p16k(16384);
+        for (uint32_t i = 0; i < 16384; ++i) p16k[i] = raw_prompt[i % 10];
+        double t_r4_16k = now_s();
+        eng.prefill(0, p16k.data(), 16384, sp);
+        t_r4_16k = now_s() - t_r4_16k;
+        printf("  [16K R4 ALL] %.1f tok/s (%.2fs)\n", 16384.0 / t_r4_16k, t_r4_16k);
+        return 0;
+    }
+
     if (mode == "stageprof") {
         printf("\n=== STAGE PROFILE (Layer 6, Full Indexer + MoE) ===\n");
         eng.profile_layer(6, 1, 100);
@@ -97,26 +379,29 @@ int main(int argc, char** argv) {
         eng.profile_layer(6, 4, 100);
         eng.profile_layer(6, 5, 100);
         eng.profile_layer(6, 8, 100);
-        for (int bm64 : {1, 0}) {
-            for (int bn32 : {1, 0}) {
-                eng.ecfg.nax_use_bm64 = (bm64 != 0);
-                eng.ecfg.moe_pf_use_bn32 = (bn32 != 0);
-                printf("--- Config: BM%d + MoE_BN%d ---\n", bm64 ? 64 : 128, bn32 ? 32 : 64);
-                eng.profile_layer(6, 512, 0);
-                eng.profile_layer(6, 2048, 0);
-                eng.profile_layer(6, 2048, 2048);
+        eng.profile_layer(6, 12, 100);
+        for (int st : {0, 1}) {
+            eng.ecfg.moe_pf_stacked = (st != 0);
+            eng.ecfg.nax_use_bm64 = (st == 0);
+            printf("--- Config: %s ---\n", st ? "R3 Stacked 8SG-BM128 + 8SG-DenseM128" : "R2 Legacy BM64+BN32");
+            eng.profile_layer(6, 2048, 0);
+            eng.profile_layer(6, 2048, 2048);
+            if (eng.ecfg.max_batch >= 4096) {
+                eng.profile_layer(6, 4096, 0);
+                eng.profile_layer(6, 4096, 4096);
             }
         }
-        // Quick 4K cold prefill timing with winning default (BM64 + BN32)
-        eng.ecfg.nax_use_bm64 = true;
-        eng.ecfg.moe_pf_use_bn32 = true;
+        eng.ecfg.moe_pf_stacked = true;
+        eng.ecfg.nax_use_bm64 = false;
         SampleParams sp; sp.temperature = 0.0f;
-        std::vector<int32_t> p4k(4096);
-        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = raw_prompt[i % 10];
-        double t0 = now_s();
-        eng.prefill(0, p4k.data(), 4096, sp);
-        double dt = now_s() - t0;
-        printf("\n  [4K Cold BM64+BN32] %.1f tok/s (%.2fs)\n", 4096.0 / dt, dt);
+        for (uint32_t plen : {4096u, 16384u}) {
+            std::vector<int32_t> p(plen);
+            for (uint32_t i = 0; i < plen; ++i) p[i] = raw_prompt[i % 10];
+            double t0 = now_s();
+            eng.prefill(0, p.data(), plen, sp);
+            double dt = now_s() - t0;
+            printf("\n  [%uK Cold R3] %.1f tok/s (%.2fs)\n", plen / 1024u, plen / dt, dt);
+        }
         return 0;
     }
 
