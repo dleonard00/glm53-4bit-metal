@@ -857,7 +857,7 @@ kernel void mla_index_topk_r8(
 kernel void mla_index_score_nax_4r(
     device bfloat* iq               [[buffer(0)]], // [B_tot, 32, 128]
     device const bfloat* x_proj     [[buffer(1)]], // [B_tot, x_stride] (iw at +2752)
-    device const bfloat* idx_k_cache[[buffer(2)]], // [n_slots, max_ctx, 128]
+    device const uint64_t* idx_ptrs [[buffer(2)]], // [MAX_SLOTS] per-slot idx_k_cache ptrs
     device const uint32_t* pos_ids  [[buffer(3)]], // [B_tot]
     device const uint32_t* slot_ids [[buffer(4)]], // [B_tot]
     device float* scores            [[buffer(5)]], // [B_blk, score_stride]
@@ -888,7 +888,7 @@ kernel void mla_index_score_nax_4r(
 
     const uint k_cnt_max = min(64u, max_p + 1u - k0);
     if (same_slot) {
-        device const ulong2* ksrc = (device const ulong2*)(idx_k_cache + (uint64_t)slot0 * p.idx_stride + (uint64_t)k0 * 128u);
+        device const ulong2* ksrc = (device const ulong2*)((device const bfloat*)idx_ptrs[slot0] + (uint64_t)k0 * 128u);
         threadgroup ulong2* kdst = (threadgroup ulong2*)smK;
         uint n_u2 = k_cnt_max * 16u; // 128 bfloats = 16 ulong2 per key
         for (uint i = tid; i < 64u * 16u; i += 128u) {
@@ -910,7 +910,7 @@ kernel void mla_index_score_nax_4r(
         const uint slot = slot_ids[b];
 
         if (!same_slot) {
-            device const ulong2* ksrc = (device const ulong2*)(idx_k_cache + (uint64_t)slot * p.idx_stride + (uint64_t)k0 * 128u);
+            device const ulong2* ksrc = (device const ulong2*)((device const bfloat*)idx_ptrs[slot] + (uint64_t)k0 * 128u);
             threadgroup ulong2* kdst = (threadgroup ulong2*)smK;
             uint n_u2 = k_cnt * 16u;
             for (uint i = tid; i < 64u * 16u; i += 128u) {
@@ -964,7 +964,7 @@ kernel void mla_index_score_nax_4r(
 template <typename PVType>
 inline void mla_sdpa_mpp_pf_v2_impl(
     device const bfloat* q_lat,
-    device const bfloat* kv_cache,
+    device const uint64_t* kv_ptrs,
     device const int32_t* sel_idx,
     device const uint32_t* pos_ids,
     device const uint32_t* slot_ids,
@@ -990,7 +990,7 @@ inline void mla_sdpa_mpp_pf_v2_impl(
     const int count = (int)(use_sparse ? p.topk : vis);
     const int tiles = (count + GM_BK - 1) / GM_BK;
 
-    device const bfloat* keys = kv_cache + (uint64_t)slot * p.kv_stride;
+    device const bfloat* keys = (device const bfloat*)kv_ptrs[slot];
     device const int32_t* list = use_sparse ? (sel_idx + (uint64_t)row * p.topk) : nullptr;
 
     const float scale_log2 = p.scale * 1.44269504088896341f;
@@ -1208,26 +1208,26 @@ inline void mla_sdpa_mpp_pf_v2_impl(
 
 [[max_total_threads_per_threadgroup(256)]]
 kernel void mla_sdpa_mpp_pf_bf(
-    device const bfloat* q_lat [[buffer(0)]], device const bfloat* kv_cache [[buffer(1)]],
+    device const bfloat* q_lat [[buffer(0)]], device const uint64_t* kv_ptrs [[buffer(1)]],
     device const int32_t* sel_idx [[buffer(2)]], device const uint32_t* pos_ids [[buffer(3)]],
     device const uint32_t* slot_ids [[buffer(4)]], device bfloat* o_lat [[buffer(5)]],
     constant MlaNaxPfParams& p [[buffer(6)]],
     uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     threadgroup int key_at[2][128]; threadgroup float red_max[2][4][16]; threadgroup float red_sum[2][4][16]; threadgroup bfloat p_hi[2][8][256];
-    mla_sdpa_mpp_pf_v2_impl<bfloat>(q_lat, kv_cache, sel_idx, pos_ids, slot_ids, o_lat, p, key_at, red_max, red_sum, p_hi, group, sg, lane);
+    mla_sdpa_mpp_pf_v2_impl<bfloat>(q_lat, kv_ptrs, sel_idx, pos_ids, slot_ids, o_lat, p, key_at, red_max, red_sum, p_hi, group, sg, lane);
 }
 
 [[max_total_threads_per_threadgroup(256)]]
 kernel void mla_sdpa_mpp_pf_fp16(
-    device const bfloat* q_lat [[buffer(0)]], device const bfloat* kv_cache [[buffer(1)]],
+    device const bfloat* q_lat [[buffer(0)]], device const uint64_t* kv_ptrs [[buffer(1)]],
     device const int32_t* sel_idx [[buffer(2)]], device const uint32_t* pos_ids [[buffer(3)]],
     device const uint32_t* slot_ids [[buffer(4)]], device bfloat* o_lat [[buffer(5)]],
     constant MlaNaxPfParams& p [[buffer(6)]],
     uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
     threadgroup int key_at[2][128]; threadgroup float red_max[2][4][16]; threadgroup float red_sum[2][4][16]; threadgroup half p_hi[2][8][256];
-    mla_sdpa_mpp_pf_v2_impl<half>(q_lat, kv_cache, sel_idx, pos_ids, slot_ids, o_lat, p, key_at, red_max, red_sum, p_hi, group, sg, lane);
+    mla_sdpa_mpp_pf_v2_impl<half>(q_lat, kv_ptrs, sel_idx, pos_ids, slot_ids, o_lat, p, key_at, red_max, red_sum, p_hi, group, sg, lane);
 }
 
 // ============================================================================

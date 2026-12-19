@@ -17,16 +17,18 @@ namespace glm53 {
 
 struct EngineConfig {
     uint32_t max_ctx = 20480;
-    uint32_t max_slots = 4;
+    uint32_t max_slots = 16;
     uint32_t max_batch = 8448;
     uint32_t mtp_k = 3;       // Single-CB K=3 for greedy T=0 (hardware DRAM sweet spot); Early-Stop Bayes K_max=4 for T>0!
-    uint32_t c4_mtp_k = 3;    // Move 37 R3: max per-stream MTP draft depth for c4 Multi-Stream Bayes R* Pruner (K=3 beats K=2 by +18.9%!)
-    int bayes_prune_mode = 2; // 0=off, 1=2-CB Bayes for all, 2=Adaptive Single-CB K in {2..4} for T=0 + Early-Stop Bayes for T>0 & c4 R* (default!)
+    uint32_t c4_mtp_k = 3;    // Move 37 R3: max per-stream MTP draft depth for multi-stream Bayes R* Pruner!
+    int bayes_prune_mode = 2; // 0=off, 1=2-CB Bayes for all, 2=Adaptive Single-CB K in {2..4} for T=0 + Early-Stop Bayes for T>0 & multi-slot R* (default!)
     bool use_draft_head = false; // Full 154,880-vocab lm_head on MTP (eliminates OOV misses on IDs >=65536!)
-    bool use_pld = false;     // Opt-in 6/8-gram cooldown-guarded PLD (off by default: avoids haystack misses!)
+    bool use_pld = true;      // Move 37 R6: Prompt-Only 8-Gram Escalating PLD (7->11, <=3072 guard -> zero haystack overhead!)
     uint32_t c1_max_k = 3;    // Adaptive c1 Single-CB max K (stays on lean B<=4 kernels!)
     bool r5_bk128 = true;     // Move 37 R5: Zero-spill 2x4 SG BQ=32 BK=128 9KB FlashMLA (3 TGs/core!)
-    uint32_t r5_nonabs_max = 4352u; // Non-Absorbed FlashMLA max L_kv (4K optimal; 16K uses absorbed+head-major o_lat!)
+    uint32_t r5_nonabs_max = 4352u; // Non-Absorbed FlashMLA optimal cap (4K optimal; 16K absorbed wins by +2.4%!)
+    bool r6_idx_nax = false;  // Optional 16-row NAX indexer (R5 1-row L2-hot indexer tied at 1063 vs 1062 tok/s!)
+    int r6_moe_split_th = 2;  // Move 37 R6: Count-Split MoE threshold for B=17..64 (c<=2 GEMV, c>2 BM=16 NAX16 -> -21..25%!)
     bool sync_bank = false;
     bool enable_prefix_cache = true;
     bool profile = false;
@@ -170,16 +172,31 @@ public:
     MMPipeline* p_mla_sdpa_256 = nullptr;
     MMPipeline* p_mla_q_rope_head = nullptr;
     MMPipeline* p_mla_sdpa_bk128 = nullptr;
+    MMPipeline* p_mla_idx_score_r6 = nullptr;
+    MMPipeline* p_moe_dedup_split_r6 = nullptr;
+    MMPipeline* p_moe_up_dedup_r6 = nullptr;
+    MMPipeline* p_moe_dn_dedup_r6 = nullptr;
+    MMPipeline* p_moe_up_nax16_db_r6 = nullptr;
+    MMPipeline* p_moe_dn_nax16_db_r6 = nullptr;
 
-    // Move 37 R5: Measured Concave Per-B Verify Timing Table (ms) + Online Per-Bucket EMA!
-    // Captures 256-expert MoE deduplication concavity (B=8->12 adds only +2.4 ms/row on M5 Ultra!).
-    float t_ver_ms[17] = {
-        31.2f, // 0 (unused)
+    // Move 37 R6: Measured Empirical Wave 2 Concave Per-B Verify Timing Table (ms, B=1..64) + Online Per-Bucket EMA!
+    // Anchored to M5 Ultra 80C Layer-6 x 78: B16=129, B24=161, B32=176, B48=210, B64=230 ms!
+    float t_ver_ms[65] = {
+        31.2f, // 0
         31.2f, 36.2f, 48.5f, 56.5f, 69.5f, 78.5f, 87.0f, 95.5f,
-        98.2f, 100.8f, 103.2f, 105.5f, 112.2f, 119.0f, 125.8f, 132.6f
+        98.2f, 100.8f, 103.2f, 105.5f, 112.2f, 119.0f, 125.8f, 129.0f,
+        133.5f, 137.8f, 142.0f, 146.0f, 149.9f, 153.7f, 157.4f, 161.0f,
+        163.0f, 165.0f, 167.0f, 168.9f, 170.8f, 172.6f, 174.4f, 176.3f,
+        178.6f, 180.9f, 183.1f, 185.3f, 187.5f, 189.6f, 191.7f, 193.8f,
+        195.9f, 197.9f, 199.9f, 201.9f, 203.9f, 205.9f, 207.8f, 209.8f,
+        211.2f, 212.5f, 213.9f, 215.2f, 216.5f, 217.8f, 219.1f, 220.4f,
+        221.7f, 222.9f, 224.2f, 225.4f, 226.6f, 227.8f, 229.0f, 230.1f
     };
     float t_draft_step_ema = 1.25f;
     static constexpr uint32_t MAX_CAND = 2048u;
+    static constexpr uint32_t MAX_SLOTS_CAP = 16u;
+    static constexpr uint32_t LAZY_INIT_CTX = 4096u;
+    static constexpr uint32_t SYNC_CAP = 16u;
 
     float t_c1_ver[8] = {31.2f, 31.2f, 36.2f, 48.5f, 56.5f, 69.5f, 78.5f, 87.0f};
     inline float pred_c1_verify_ms(int B) const {
@@ -187,26 +204,97 @@ public:
         return t_c1_ver[b];
     }
     inline float pred_c4_verify_ms(uint32_t M_tot, uint32_t /*n_act*/) const {
-        int b = std::clamp((int)M_tot, 1, 16);
+        int b = std::clamp((int)M_tot, 1, 64);
         return t_ver_ms[b];
     }
     inline void update_c1_verify_ema(int B, double ver_ms) {
-        if (ver_ms <= 5.0 || ver_ms >= 300.0) return;
+        if (ver_ms <= 5.0 || ver_ms >= 500.0) return;
         int b = std::clamp(B, 1, 7);
         t_c1_ver[b] = 0.85f * t_c1_ver[b] + 0.15f * (float)ver_ms;
     }
     inline void update_c4_verify_ema(uint32_t M_tot, uint32_t /*n_act*/, double ver_ms) {
-        if (ver_ms <= 5.0 || ver_ms >= 300.0) return;
-        int b = std::clamp((int)M_tot, 1, 16);
+        if (ver_ms <= 5.0 || ver_ms >= 600.0) return;
+        int b = std::clamp((int)M_tot, 1, 64);
         t_ver_ms[b] = 0.85f * t_ver_ms[b] + 0.15f * (float)ver_ms;
     }
 
-    // Shared GPU buffers (KV + Indexer + Scratch)
-    ergo::MetalArena* kv_arena = nullptr;
+    // Move 37 R6: Lazy Adaptive-Capacity Per-Slot KV Arena (slot 0 = max_ctx eager, slots 1..15 = 4K lazy -> auto-grow!)
+    struct KvSlotAlloc {
+        ergo::MetalArena* arena = nullptr;
+        uint32_t cap_ctx = 0;
+        std::vector<ergo::Slice> kv;  // [n_kv]
+        std::vector<ergo::Slice> idx; // [n_idx]
+    };
+    std::vector<KvSlotAlloc> kv_slots;
+    ergo::Slice b_kv_ptrs;  // [n_kv, MAX_SLOTS_CAP] U64
+    ergo::Slice b_idx_ptrs; // [n_idx, MAX_SLOTS_CAP] U64
     ergo::MetalArena* scratch_arena = nullptr;
 
-    std::vector<ergo::Slice> kv_layers;   // [num_layers + (has_mtp?1:0)] each [max_slots, max_ctx, 576] BF16
-    std::vector<ergo::Slice> idx_layers;  // [num_full_indexers + (has_mtp?1:0)] each [max_slots, max_ctx, 128] BF16
+    inline uint64_t kv_ptrs_addr(uint32_t layer_idx) const {
+        return b_kv_ptrs.gpu_addr + (uint64_t)layer_idx * MAX_SLOTS_CAP * sizeof(uint64_t);
+    }
+    inline uint64_t idx_ptrs_addr(uint32_t idx_slot) const {
+        return b_idx_ptrs.gpu_addr + (uint64_t)idx_slot * MAX_SLOTS_CAP * sizeof(uint64_t);
+    }
+    inline uint64_t kv_slot_addr(uint32_t layer_idx, uint32_t slot) const {
+        return kv_slots[slot].kv[layer_idx].gpu_addr;
+    }
+
+    void ensure_slot_kv(uint32_t slot, uint32_t need_ctx) {
+        if (slot >= kv_slots.size()) return;
+        auto& ks = kv_slots[slot];
+        if (ks.cap_ctx >= need_ctx && ks.arena != nullptr) return;
+        const auto& c = weights.cfg;
+        uint32_t n_kv = c.num_layers + (weights.has_mtp ? 1u : 0u);
+        uint32_t n_idx = c.num_full_indexers + (weights.has_mtp ? 1u : 0u);
+        uint32_t new_cap = (slot == 0u || need_ctx > LAZY_INIT_CTX) ? ecfg.max_ctx : std::min(ecfg.max_ctx, LAZY_INIT_CTX);
+        if (new_cap < need_ctx) new_cap = std::min(ecfg.max_ctx, need_ctx);
+        size_t kv_bytes = (size_t)new_cap * (c.kv_lora_rank + c.qk_rope_dim) * 2ull;
+        size_t idx_bytes = (size_t)new_cap * c.idx_head_dim * 2ull;
+        size_t tot_bytes = kv_bytes * n_kv + idx_bytes * n_idx;
+
+        auto* new_arena = new ergo::MetalArena(ctx, 1ull << 30, tot_bytes, false, false);
+        std::vector<ergo::Slice> new_kv(n_kv), new_idx(n_idx);
+        for (uint32_t l = 0; l < n_kv; ++l) new_kv[l] = new_arena->alloc(kv_bytes);
+        for (uint32_t l = 0; l < n_idx; ++l) new_idx[l] = new_arena->alloc(idx_bytes);
+        new_arena->commit_and_first_touch(slot == 0u ? p_first_touch : nullptr);
+
+        // If growing an active slot, preserve existing KV/indexer rows via 1 single-CB GPU DMA blit!
+        if (ks.arena != nullptr && slot < streams.size() && streams[slot].pos > 0u) {
+            uint32_t old_pos = std::min(streams[slot].pos, ks.cap_ctx);
+            uint32_t old_mtp = std::min(streams[slot].mtp_pos, ks.cap_ctx);
+            mm_cmd_set_bank(ctx, 0);
+            mm_cmd_begin(ctx);
+            mm_enc_begin(ctx);
+            for (uint32_t l = 0; l < n_kv; ++l) {
+                uint32_t rows = (l == c.num_layers) ? old_mtp : old_pos;
+                if (rows > 0u) {
+                    mm_enc_copy_buf(ctx, ks.kv[l].buf, ks.kv[l].offset, new_kv[l].buf, new_kv[l].offset,
+                                    (size_t)rows * (c.kv_lora_rank + c.qk_rope_dim) * 2ull);
+                }
+            }
+            for (uint32_t l = 0; l < n_idx; ++l) {
+                uint32_t rows = (l == c.num_full_indexers) ? old_mtp : old_pos;
+                if (rows > 0u) {
+                    mm_enc_copy_buf(ctx, ks.idx[l].buf, ks.idx[l].offset, new_idx[l].buf, new_idx[l].offset,
+                                    (size_t)rows * c.idx_head_dim * 2ull);
+                }
+            }
+            mm_enc_end(ctx);
+            mm_cmd_submit_and_wait(ctx, nullptr);
+        }
+
+        delete ks.arena;
+        ks.arena = new_arena;
+        ks.cap_ctx = new_cap;
+        ks.kv = std::move(new_kv);
+        ks.idx = std::move(new_idx);
+
+        uint64_t* kvp = (uint64_t*)b_kv_ptrs.cpu_ptr;
+        uint64_t* idxp = (uint64_t*)b_idx_ptrs.cpu_ptr;
+        for (uint32_t l = 0; l < n_kv; ++l) kvp[(size_t)l * MAX_SLOTS_CAP + slot] = ks.kv[l].gpu_addr;
+        for (uint32_t l = 0; l < n_idx; ++l) idxp[(size_t)l * MAX_SLOTS_CAP + slot] = ks.idx[l].gpu_addr;
+    }
 
     ergo::Slice b_inv_freq;     // [32] F32
     ergo::Slice b_tok_ids;      // [max_batch] I32
@@ -237,12 +325,13 @@ public:
     ergo::Slice b_k_full;       // [64, 4096, 256] BF16 (aliased in pool_a)
     ergo::Slice b_v_full;       // [64, 4096, 256] BF16 (aliased in pool_a)
 
-    static constexpr uint32_t MAX_DEC_B = 16;
+    static constexpr uint32_t MAX_DEC_B = 64;
     static constexpr uint32_t MAX_SPLITS = 16;
-    ergo::Slice b_sdpa_po;      // [MAX_DEC_B, MAX_SPLITS, 64, 512] F32
-    ergo::Slice b_sdpa_pm;      // [MAX_DEC_B, MAX_SPLITS, 64] F32
-    ergo::Slice b_sdpa_pl;      // [MAX_DEC_B, MAX_SPLITS, 64] F32
-    ergo::Slice b_sk_part;      // [8, MAX_DEC_B, 6144] F32 (~3.2 MiB, padded to 8 MiB for Split-K NAX!)
+    static constexpr uint32_t MAX_SDPA_SLICES = 256; // B * n_splits <= 256 (32 MiB exact, zero extra RAM!)
+    ergo::Slice b_sdpa_po;      // [MAX_SDPA_SLICES, 64, 512] F32
+    ergo::Slice b_sdpa_pm;      // [MAX_SDPA_SLICES, 64] F32
+    ergo::Slice b_sdpa_pl;      // [MAX_SDPA_SLICES, 64] F32
+    ergo::Slice b_sk_part;      // [8, 16, 6144] F32 (~3.2 MiB, padded to 8 MiB for Split-K NAX!)
 
     ergo::Slice b_mlp_gu;       // [max_batch, 24576] BF16 (Pool A, Dense FFN)
     ergo::Slice b_mlp_act;      // [max_batch, 12288] BF16 (Pool A, Dense FFN)
@@ -255,6 +344,7 @@ public:
     ergo::Slice b_moe_idx;      // [max_batch, 8] U32
     ergo::Slice b_moe_wts;      // [max_batch, 8] BF16
     ergo::Slice b_u_exp, b_u_cnt, b_u_rows, b_u_slots, b_u_scores, b_u_num, b_ind_up, b_ind_dn;
+    ergo::Slice b_hi_exp, b_hi_m0, b_hi_mc, b_ind_hi_up, b_ind_hi_dn;
     ergo::Slice b_moe_act_dec;  // [MAX_DEC_B * 8, 2048] BF16
     ergo::Slice b_moe_yslot;    // [MAX_DEC_B, H, 8] F32
 
@@ -286,7 +376,8 @@ public:
         mm_residency_release(ctx);
         prefix_cache.release(ctx);
         delete scratch_arena; scratch_arena = nullptr;
-        delete kv_arena; kv_arena = nullptr;
+        for (auto& ks : kv_slots) { delete ks.arena; ks.arena = nullptr; }
+        kv_slots.clear();
         delete weights.weight_arena; weights.weight_arena = nullptr;
         delete weights.shared_arena; weights.shared_arena = nullptr;
         auto dp = [&](MMPipeline*& p) { if (p) { mm_pipeline_destroy(p); p = nullptr; } };
@@ -307,6 +398,8 @@ public:
         dp(p_mla_sdpa_bf); dp(p_mla_sdpa_fp16);
         dp(p_mla_q_rope_ip); dp(p_mla_kv_proj_k); dp(p_mla_kv_proj_v); dp(p_mla_build_mask); dp(p_mla_sdpa_256);
         dp(p_mla_q_rope_head); dp(p_mla_sdpa_bk128);
+        dp(p_mla_idx_score_r6); dp(p_moe_dedup_split_r6); dp(p_moe_up_dedup_r6); dp(p_moe_dn_dedup_r6);
+        dp(p_moe_up_nax16_db_r6); dp(p_moe_dn_nax16_db_r6);
         if (at) { mm_argtable_destroy(at); at = nullptr; }
         if (at2) { mm_argtable_destroy(at2); at2 = nullptr; }
         mm_destroy(ctx); ctx = nullptr;
@@ -337,6 +430,9 @@ public:
         if (const char* v = getenv("GLM53_R4_NONABS")) ecfg.r4_non_abs = (atoi(v) != 0);
         if (const char* v = getenv("GLM53_R5_BK128")) ecfg.r5_bk128 = (atoi(v) != 0);
         if (const char* v = getenv("GLM53_R5_NONABS_MAX")) ecfg.r5_nonabs_max = (uint32_t)atoi(v);
+        if (const char* v = getenv("GLM53_R6_IDX")) ecfg.r6_idx_nax = (atoi(v) != 0);
+        if (const char* v = getenv("GLM53_R6_MOE_SPLIT_TH")) ecfg.r6_moe_split_th = atoi(v);
+        ecfg.max_slots = std::clamp(ecfg.max_slots, 1u, MAX_SLOTS_CAP);
 
         auto t0 = std::chrono::steady_clock::now();
         ctx = mm_init(metallib_path.c_str());
@@ -433,24 +529,19 @@ public:
         p_mla_sdpa_256       = cp("mla_sdpa_dense_nax_256");
         p_mla_q_rope_head    = cp("mla_q_rope_head_inplace");
         p_mla_sdpa_bk128     = cp("mla_sdpa_dense_nax_256_bk128");
+        p_mla_idx_score_r6   = cp("mla_index_score_nax_r6");
+        p_moe_dedup_split_r6 = cp("moe_dedup_split_r6");
+        p_moe_up_dedup_r6    = cp("moe_up_dedup_r6");
+        p_moe_dn_dedup_r6    = cp("moe_dn_dedup_r6");
+        p_moe_up_nax16_db_r6 = cp("moe_up_nax16_db_r6");
+        p_moe_dn_nax16_db_r6 = cp("moe_dn_nax16_db_r6");
 
         if (!weights.load(ctx, p_first_touch, model_dir)) return false;
 
-        // Allocate KV + Indexer caches in shared residency
+        // Allocate scratch buffers with mutually-exclusive Pool A & Pool B aliasing
         const auto& c = weights.cfg;
         uint32_t n_kv = c.num_layers + (weights.has_mtp ? 1u : 0u);
         uint32_t n_idx = c.num_full_indexers + (weights.has_mtp ? 1u : 0u);
-        size_t kv_per_layer = (size_t)ecfg.max_slots * ecfg.max_ctx * (c.kv_lora_rank + c.qk_rope_dim) * 2ull;
-        size_t idx_per_layer = (size_t)ecfg.max_slots * ecfg.max_ctx * c.idx_head_dim * 2ull;
-        size_t kv_total = kv_per_layer * n_kv + idx_per_layer * n_idx;
-
-        kv_arena = new ergo::MetalArena(ctx, 1ull << 30, kv_total, false, false);
-        kv_layers.resize(n_kv);
-        for (uint32_t l = 0; l < n_kv; ++l) kv_layers[l] = kv_arena->alloc(kv_per_layer);
-        idx_layers.resize(n_idx);
-        for (uint32_t l = 0; l < n_idx; ++l) idx_layers[l] = kv_arena->alloc(idx_per_layer);
-
-        // Allocate scratch buffers with mutually-exclusive Pool A & Pool B aliasing (1.18 GiB at B=4096!)
         uint32_t MB = ecfg.max_batch;
         uint32_t H = c.hidden_size;
         auto sub_slice = [](const ergo::Slice& base, size_t off, size_t sz) -> ergo::Slice {
@@ -461,9 +552,14 @@ public:
         size_t pool_b_bytes = std::max<size_t>((size_t)MB * 64 * 512 * 2,
                                                (size_t)MB * 8 * c.moe_inter * 2 + (size_t)MB * (3 * c.moe_inter) * 2);
         size_t est_scratch = pool_a_bytes + pool_b_bytes + (size_t)MB * (6 * H * 2 + 2784 * 2 + 2048 * 2 + 32 * 128 * 2 + 2048 * 4 + 256 * 4)
-                           + (size_t)512 * ecfg.max_ctx * 4 + (size_t)MAX_DEC_B * (c.vocab_size * 4 + MAX_SPLITS * 64 * 512 * 4) + (64ull << 20);
+                           + (size_t)512 * ecfg.max_ctx * 4 + (size_t)MAX_DEC_B * (c.vocab_size * 4 + H * 8 * 4) + (size_t)MAX_SDPA_SLICES * 64 * 512 * 4 + (64ull << 20);
         scratch_arena = new ergo::MetalArena(ctx, 2ull << 30, est_scratch, false, false);
         auto A = [&](size_t bytes) { return scratch_arena->alloc(bytes); };
+
+        b_kv_ptrs      = A((size_t)n_kv * MAX_SLOTS_CAP * sizeof(uint64_t));
+        b_idx_ptrs     = A((size_t)n_idx * MAX_SLOTS_CAP * sizeof(uint64_t));
+        memset(b_kv_ptrs.cpu_ptr, 0, b_kv_ptrs.size);
+        memset(b_idx_ptrs.cpu_ptr, 0, b_idx_ptrs.size);
 
         b_inv_freq     = A(32 * sizeof(float));
         b_tok_ids      = A(MB * sizeof(int32_t));
@@ -474,7 +570,7 @@ public:
         b_x_norm       = A((size_t)MB * H * 2);
         b_h_norm       = A((size_t)MB * H * 2);
         b_slot_last_h  = A((size_t)ecfg.max_slots * H * 2);
-        b_slot_sync_h  = A((size_t)ecfg.max_slots * MAX_DEC_B * H * 2);
+        b_slot_sync_h  = A((size_t)ecfg.max_slots * SYNC_CAP * H * 2);
         b_mtp_chain_h  = A((size_t)ecfg.max_slots * H * 2);
         b_draft_out    = A(16 * sizeof(int32_t));
 
@@ -488,22 +584,27 @@ public:
         b_sel_idx      = A((size_t)MB * 2048 * sizeof(int32_t));
         b_sparse_mask  = A(8448ull * 272ull * sizeof(uint32_t));
 
-        b_sdpa_po      = A((size_t)MAX_DEC_B * MAX_SPLITS * 64 * 512 * sizeof(float));
-        b_sdpa_pm      = A((size_t)MAX_DEC_B * MAX_SPLITS * 64 * sizeof(float));
-        b_sdpa_pl      = A((size_t)MAX_DEC_B * MAX_SPLITS * 64 * sizeof(float));
-        b_sk_part      = A(8ull * 1024 * 1024);
+        b_sdpa_po      = A((size_t)MAX_SDPA_SLICES * 64 * 512 * sizeof(float));
+        b_sdpa_pm      = A((size_t)MAX_SDPA_SLICES * 64 * sizeof(float));
+        b_sdpa_pl      = A((size_t)MAX_SDPA_SLICES * 64 * sizeof(float));
+        b_sk_part      = A(16ull * 1024 * 1024);
 
         b_router_logits= A((size_t)MB * 256 * sizeof(float));
         b_moe_idx      = A((size_t)MB * 8 * sizeof(uint32_t));
         b_moe_wts      = A((size_t)MB * 8 * 2);
         b_u_exp        = A(256 * sizeof(uint32_t));
         b_u_cnt        = A(256 * sizeof(uint32_t));
-        b_u_rows       = A(256 * 16 * sizeof(uint32_t));
-        b_u_slots      = A(256 * 16 * sizeof(uint32_t));
-        b_u_scores     = A(256 * 16 * 2);
+        b_u_rows       = A(256 * 64 * sizeof(uint32_t));
+        b_u_slots      = A(256 * 64 * sizeof(uint32_t));
+        b_u_scores     = A(256 * 64 * 2);
         b_u_num        = A(16 * sizeof(uint32_t));
         b_ind_up       = A(16 * sizeof(uint32_t));
         b_ind_dn       = A(16 * sizeof(uint32_t));
+        b_hi_exp       = A(512 * sizeof(uint32_t));
+        b_hi_m0        = A(512 * sizeof(uint32_t));
+        b_hi_mc        = A(512 * sizeof(uint32_t));
+        b_ind_hi_up    = A(16 * sizeof(uint32_t));
+        b_ind_hi_dn    = A(16 * sizeof(uint32_t));
         b_moe_act_dec  = A((size_t)MAX_DEC_B * 8 * c.moe_inter * 2);
         b_moe_yslot    = A((size_t)MAX_DEC_B * H * 8 * sizeof(float));
 
@@ -549,8 +650,11 @@ public:
         b_cand_idx     = A((size_t)MAX_DEC_B * MAX_CAND * sizeof(int32_t));
         b_cand_cnt     = A((size_t)MAX_DEC_B * sizeof(uint32_t));
 
-        kv_arena->commit_and_first_touch(p_first_touch);
         scratch_arena->commit_and_first_touch(p_first_touch);
+        // Move 37 R6: Eagerly allocate ONLY slot 0 (max_ctx); slots 1..max_slots-1 allocate lazily at 4K (0.37 GiB/slot)!
+        kv_slots.resize(ecfg.max_slots);
+        streams.resize(ecfg.max_slots);
+        ensure_slot_kv(0u, ecfg.max_ctx);
         prefix_cache.configure(n_kv, n_idx, std::min<uint32_t>(ecfg.max_ctx, 19000u));
 
         // Precompute float64 RoPE inv_freq[32] -> F32
@@ -559,10 +663,9 @@ public:
             invp[i] = (float)std::pow((double)c.rope_theta, -(double)(2u * i) / 64.0);
         }
 
-        streams.resize(ecfg.max_slots);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        fprintf(stderr, "[engine] Ready in %.2fs | KV=%.2f GiB | Scratch=%.0f MiB | MTP=%s (K=%u) | BankChain=%s\n",
-                load_s, kv_arena->total_allocated_bytes() / 1073741824.0,
+        fprintf(stderr, "[engine] Ready in %.2fs | KV_init=%.2f GiB (lazy %u slots) | Scratch=%.0f MiB | MTP=%s (K=%u) | BankChain=%s\n",
+                load_s, kv_slots[0].arena->total_allocated_bytes() / 1073741824.0, ecfg.max_slots,
                 scratch_arena->total_allocated_bytes() / 1048576.0,
                 weights.has_mtp ? "ON" : "OFF", ecfg.mtp_k,
                 ecfg.sync_bank ? "SYNC" : "GPU-EVENT");
@@ -589,8 +692,8 @@ public:
         } else if (M >= ecfg.nax_m16_min && M <= 16u && W.N >= 16384u && W.K <= 6144u) {
             mm_enc_set_pipeline(ctx, p_gemm4_m16_bn32);
             mm_enc_dispatch_tg(ctx, (W.N + 31u) >> 5, 1, 1, 128, 1, 1);
-        } else if (M >= ecfg.nax_m16_min && M <= 16u && W.K >= 6144u && W.N < 16384u && tbl == nullptr) {
-            uint32_t sk = (W.K >= 12288u) ? 8u : 4u;
+        } else if (M >= ecfg.nax_m16_min && M <= 64u && W.K >= 6144u && W.N < 16384u && tbl == nullptr) {
+            uint32_t sk = (W.K >= 12288u) ? ((M <= 32u) ? 8u : 4u) : ((M <= 32u) ? 4u : 2u);
             if ((size_t)sk * M * W.N * sizeof(float) <= b_sk_part.size) {
                 struct MlxSkP { uint32_t M, N, K, flags, SK; } sp{M, W.N, W.K, flags, sk};
                 uint64_t spa = mm_push_constants(ctx, &sp, sizeof(sp));
@@ -602,7 +705,7 @@ public:
                 mm_argtable_set_addr(t, 5, spa);
                 mm_enc_set_pipeline(ctx, p_gemm4_m16_bn32_sk);
                 mm_enc_set_argtable(ctx, t);
-                mm_enc_dispatch_tg(ctx, (W.N + 31u) >> 5, sk, 1, 128, 1, 1);
+                mm_enc_dispatch_tg(ctx, (W.N + 31u) >> 5, sk, (M + 15u) >> 4, 128, 1, 1);
                 mm_enc_barrier(ctx);
 
                 mm_argtable_set_addr(t, 0, b_sk_part.gpu_addr);
@@ -684,8 +787,8 @@ public:
         uint32_t H = c.hidden_size;
         uint32_t kv_stride = ecfg.max_ctx * 576u;
         uint32_t idx_stride = ecfg.max_ctx * 128u;
-        uint64_t kv_addr = kv_layers[lw.layer_idx].gpu_addr;
-        uint64_t idx_addr = (lw.indexer_slot >= 0) ? idx_layers[lw.indexer_slot].gpu_addr : kv_addr;
+        uint64_t kv_addr = kv_ptrs_addr(lw.layer_idx);
+        uint64_t idx_addr = (lw.indexer_slot >= 0) ? idx_ptrs_addr((uint32_t)lw.indexer_slot) : kv_addr;
 
         // 0. Input RMSNorm (skipped when previous layer fused it into b_x_norm!)
         if (!already_normed) {
@@ -732,7 +835,7 @@ public:
             uint32_t mask_words = (L_kv_na + 31u) >> 5;
             uint32_t use_mask = (max_pos >= c.idx_topk) ? 1u : 0u;
             struct NonAbsP { uint32_t B, L_kv, kv_stride, slot, topk, mask_words, use_mask; float scale; } nap{
-                B, L_kv_na, kv_stride, single_slot, c.idx_topk, mask_words, use_mask, 0.0625f
+                B, L_kv_na, 0u, 0u, c.idx_topk, mask_words, use_mask, 0.0625f
             };
             napa = mm_push_constants(ctx, &nap, sizeof(nap));
         }
@@ -742,8 +845,8 @@ public:
         if (run_indexer) {
             disp_q4(b_qr.gpu_addr, lw.idx_wq_b, b_iq.gpu_addr, B, 1u, 0, at2);
         } else if (use_non_abs) {
-            // Overlap K_full proj (reads kv_addr -> writes pool_a) with q_b_proj (reads b_qr -> writes pool_b)!
-            mm_argtable_set_addr(at2, 0, kv_addr);
+            // Overlap K_full proj (reads kv_slot_addr -> writes pool_a) with q_b_proj (reads b_qr -> writes pool_b)!
+            mm_argtable_set_addr(at2, 0, kv_slot_addr(lw.layer_idx, single_slot));
             mm_argtable_set_addr(at2, 1, lw.embed_q.w);
             mm_argtable_set_addr(at2, 2, lw.embed_q.s);
             mm_argtable_set_addr(at2, 3, lw.embed_q.b);
@@ -766,7 +869,7 @@ public:
                 mm_enc_set_argtable(ctx, at);
                 mm_enc_dispatch_tg(ctx, 64, (B + 7u) >> 3, 1, 256, 1, 1);
 
-                mm_argtable_set_addr(at2, 0, kv_addr);
+                mm_argtable_set_addr(at2, 0, kv_slot_addr(lw.layer_idx, single_slot));
                 mm_argtable_set_addr(at2, 1, lw.unembed_out.w);
                 mm_argtable_set_addr(at2, 2, lw.unembed_out.s);
                 mm_argtable_set_addr(at2, 3, lw.unembed_out.b);
@@ -797,7 +900,7 @@ public:
                 mm_enc_barrier(ctx);
 
                 {
-                    mm_argtable_set_addr(at, 0, kv_addr);
+                    mm_argtable_set_addr(at, 0, kv_slot_addr(lw.layer_idx, single_slot));
                     mm_argtable_set_addr(at, 1, lw.embed_q.w);
                     mm_argtable_set_addr(at, 2, lw.embed_q.s);
                     mm_argtable_set_addr(at, 3, lw.embed_q.b);
@@ -808,7 +911,7 @@ public:
                     mm_enc_dispatch_tg(ctx, 3, (L_kv_na + 127u) >> 7, 64, 256, 1, 1);
                 }
                 {
-                    mm_argtable_set_addr(at2, 0, kv_addr);
+                    mm_argtable_set_addr(at2, 0, kv_slot_addr(lw.layer_idx, single_slot));
                     mm_argtable_set_addr(at2, 1, lw.unembed_out.w);
                     mm_argtable_set_addr(at2, 2, lw.unembed_out.s);
                     mm_argtable_set_addr(at2, 3, lw.unembed_out.b);
@@ -844,9 +947,15 @@ public:
                     mm_argtable_set_addr(at, 4, b_slot_ids.gpu_addr);
                     mm_argtable_set_addr(at, 5, b_idx_scores.gpu_addr);
                     mm_argtable_set_addr(at, 6, pa);
-                    mm_enc_set_pipeline(ctx, p_mla_idx_score);
-                    mm_enc_set_argtable(ctx, at);
-                    mm_enc_dispatch_tg(ctx, (blk_max_pos + 1u + 63u) >> 6, blk, 1, 128, 1, 1);
+                    if (ecfg.r6_idx_nax && single_slot != 0xFFFFFFFFu && blk >= 16u) {
+                        mm_enc_set_pipeline(ctx, p_mla_idx_score_r6);
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, (blk_max_pos + 1u + 63u) >> 6, (blk + 15u) >> 4, 1, 256, 1, 1);
+                    } else {
+                        mm_enc_set_pipeline(ctx, p_mla_idx_score);
+                        mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, (blk_max_pos + 1u + 63u) >> 6, blk, 1, 128, 1, 1);
+                    }
                     mm_enc_barrier(ctx);
 
                     struct TopkP { uint32_t B, row_off, score_stride, topk; } tp{blk, r0, ecfg.max_ctx, c.idx_topk};
@@ -908,8 +1017,8 @@ public:
                 mm_enc_set_pipeline(ctx, p_mla_absorb_dec_hi);
                 mm_enc_dispatch_tg(ctx, 2048, 1, 1, 128, 1, 1);
             } else if (B <= 32u) {
-                mm_enc_set_pipeline(ctx, p_mla_absorb);
-                mm_enc_dispatch_tg(ctx, 512, (B + 7u) >> 3, 1, 128, 1, 1);
+                mm_enc_set_pipeline(ctx, p_mla_absorb_nax);
+                mm_enc_dispatch_tg(ctx, 8, (B + 63u) >> 6, 64, 128, 1, 1);
             } else if (ecfg.r4_mla_proj) {
                 mm_enc_set_pipeline(ctx, p_mla_absorb_seg128);
                 mm_enc_dispatch_tg(ctx, 8, (B + 127u) >> 7, 64, 256, 1, 1);
@@ -952,9 +1061,15 @@ public:
                 mm_argtable_set_addr(at, 4, b_slot_ids.gpu_addr);
                 mm_argtable_set_addr(at, 5, b_idx_scores.gpu_addr);
                 mm_argtable_set_addr(at, 6, pa);
-                mm_enc_set_pipeline(ctx, p_mla_idx_score);
-                mm_enc_set_argtable(ctx, at);
-                mm_enc_dispatch_tg(ctx, (blk_max_pos + 1u + 63u) >> 6, blk, 1, 128, 1, 1);
+                if (ecfg.r6_idx_nax && single_slot != 0xFFFFFFFFu && blk >= 16u) {
+                    mm_enc_set_pipeline(ctx, p_mla_idx_score_r6);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, (blk_max_pos + 1u + 63u) >> 6, (blk + 15u) >> 4, 1, 256, 1, 1);
+                } else {
+                    mm_enc_set_pipeline(ctx, p_mla_idx_score);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, (blk_max_pos + 1u + 63u) >> 6, blk, 1, 128, 1, 1);
+                }
                 mm_enc_barrier(ctx);
 
                 struct TopkP { uint32_t B, row_off, score_stride, topk; } tp{blk, r0, ecfg.max_ctx, c.idx_topk};
@@ -991,6 +1106,7 @@ public:
                 mm_enc_barrier(ctx);
             } else {
                 uint32_t n_splits = (eff_kv <= 512u ? 4u : (eff_kv <= 1024u ? 8u : 16u));
+                n_splits = std::min(n_splits, std::max(1u, MAX_SDPA_SLICES / B));
                 struct SplitP { uint32_t B, kv_stride, topk, n_splits; float scale; } p{
                     B, kv_stride, c.idx_topk, n_splits, 0.0625f
                 };
@@ -1052,9 +1168,9 @@ public:
             } else if (B <= 16u) {
                 mm_enc_set_pipeline(ctx, p_mla_unembed_dec_hi);
                 mm_enc_dispatch_tg(ctx, 1024, 1, 1, 128, 1, 1);
-            } else if (B <= 32u) {
-                mm_enc_set_pipeline(ctx, p_mla_unembed);
-                mm_enc_dispatch_tg(ctx, 256, (B + 7u) >> 3, 1, 128, 1, 1);
+            } else if (B <= MAX_DEC_B) {
+                mm_enc_set_pipeline(ctx, p_mla_unembed_nax);
+                mm_enc_dispatch_tg(ctx, 4, (B + 63u) >> 6, 64, 128, 1, 1);
             } else if (ecfg.r4_mla_proj) {
                 mm_enc_set_pipeline(ctx, p_mla_unembed_seg128);
                 mm_enc_dispatch_tg(ctx, 4, (B + 127u) >> 7, 64, 256, 1, 1);
@@ -1104,7 +1220,7 @@ public:
                 mm_argtable_set_addr(at, 1, lw.moe_gate_w);
                 mm_argtable_set_addr(at, 2, b_router_logits.gpu_addr);
                 mm_argtable_set_addr(at, 3, pa);
-                if (B <= MAX_DEC_B) {
+                if (B <= 16u) {
                     mm_enc_set_pipeline(ctx, p_router_mb);
                     mm_enc_set_argtable(ctx, at);
                     mm_enc_dispatch_tg(ctx, 32, (B + 7u) >> 3, 1, 128, 1, 1);
@@ -1192,8 +1308,8 @@ public:
                     mm_enc_dispatch_tg(ctx, 1u, 1, 1, 256, 1, 1);
                     mm_enc_barrier(ctx);
                 }
-            } else if (B <= MAX_DEC_B) {
-                // Dedup + shared_down concurrently!
+            } else if (B <= 16u) {
+                // Dedup + shared_down concurrently! (Ultra-lean B=2..16 path, zero regression on c1/c4!)
                 {
                     struct DdP { uint32_t R, topk, up_tiles, dn_tiles; } p{B, c.top_k, c.moe_inter >> 3, H >> 4};
                     uint64_t pa = mm_push_constants(ctx, &p, sizeof(p));
@@ -1256,6 +1372,127 @@ public:
                     mm_enc_dispatch_tg_indirect(ctx, b_ind_dn.gpu_addr, 128, 1, 1);
                     mm_enc_barrier(ctx);
                 }
+                // Fused combine + shared + residual + next layer input_norm!
+                {
+                    struct CnP { uint32_t R, H, has_next; float eps; } cp{B, H, next_input_norm ? 1u : 0u, c.rms_norm_eps};
+                    uint64_t cpa = mm_push_constants(ctx, &cp, sizeof(cp));
+                    mm_argtable_set_addr(at, 0, b_moe_yslot.gpu_addr);
+                    mm_argtable_set_addr(at, 1, b_sh_out.gpu_addr);
+                    mm_argtable_set_addr(at, 2, b_h_res.gpu_addr);
+                    mm_argtable_set_addr(at, 3, next_input_norm ? next_input_norm : lw.post_norm);
+                    mm_argtable_set_addr(at, 4, b_x_norm.gpu_addr);
+                    mm_argtable_set_addr(at, 5, cpa);
+                    mm_enc_set_pipeline(ctx, p_moe_comb_norm);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, B, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx);
+                }
+            } else if (B <= MAX_DEC_B && ecfg.r6_moe_split_th >= 0) {
+                // Move 37 R6: Count-Split Double-Buffered BM=16 Q4 NAX MoE (B=17..64 for c8/c16!)
+                {
+                    struct SplitDdP { uint32_t R, topk, up_lo, dn_lo, up_hi, dn_hi, split_th; } sp{
+                        B, c.top_k, c.moe_inter >> 3, H >> 4, c.moe_inter >> 5, H >> 6, (uint32_t)ecfg.r6_moe_split_th
+                    };
+                    uint64_t spa = mm_push_constants(ctx, &sp, sizeof(sp));
+                    mm_argtable_set_addr(at, 0, b_moe_idx.gpu_addr);
+                    mm_argtable_set_addr(at, 1, b_moe_wts.gpu_addr);
+                    mm_argtable_set_addr(at, 2, b_u_exp.gpu_addr);
+                    mm_argtable_set_addr(at, 3, b_u_cnt.gpu_addr);
+                    mm_argtable_set_addr(at, 4, b_u_rows.gpu_addr);
+                    mm_argtable_set_addr(at, 5, b_u_slots.gpu_addr);
+                    mm_argtable_set_addr(at, 6, b_u_scores.gpu_addr);
+                    mm_argtable_set_addr(at, 7, b_u_num.gpu_addr);
+                    mm_argtable_set_addr(at, 8, b_ind_up.gpu_addr);
+                    mm_argtable_set_addr(at, 9, b_ind_dn.gpu_addr);
+                    mm_argtable_set_addr(at, 10, b_hi_exp.gpu_addr);
+                    mm_argtable_set_addr(at, 11, b_hi_m0.gpu_addr);
+                    mm_argtable_set_addr(at, 12, b_hi_mc.gpu_addr);
+                    mm_argtable_set_addr(at, 13, b_ind_hi_up.gpu_addr);
+                    mm_argtable_set_addr(at, 14, b_ind_hi_dn.gpu_addr);
+                    mm_argtable_set_addr(at, 15, spa);
+                    mm_enc_set_pipeline(ctx, p_moe_dedup_split_r6);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg(ctx, 1, 1, 1, 256, 1, 1);
+                }
+                disp_q4(b_moe_sh_act.gpu_addr, lw.shared_down, b_sh_out.gpu_addr, B, 1u, 0, at2);
+                mm_enc_barrier(ctx);
+
+                // Concurrent Up+SwiGLU wave: light experts (c<=th) on GEMV + heavy experts (c>th) on BM=16 NAX16 DB!
+                struct MdP { uint32_t R, H, N, topk; } mp{B, H, c.moe_inter, c.top_k};
+                uint64_t mpa = mm_push_constants(ctx, &mp, sizeof(mp));
+                if (ecfg.r6_moe_split_th > 0) {
+                    mm_argtable_set_addr(at, 0, b_x_norm.gpu_addr);
+                    mm_argtable_set_addr(at, 1, lw.sw_gate.w);
+                    mm_argtable_set_addr(at, 2, lw.sw_gate.s);
+                    mm_argtable_set_addr(at, 3, lw.sw_gate.b);
+                    mm_argtable_set_addr(at, 4, lw.sw_up.w);
+                    mm_argtable_set_addr(at, 5, lw.sw_up.s);
+                    mm_argtable_set_addr(at, 6, lw.sw_up.b);
+                    mm_argtable_set_addr(at, 7, b_u_exp.gpu_addr);
+                    mm_argtable_set_addr(at, 8, b_u_cnt.gpu_addr);
+                    mm_argtable_set_addr(at, 9, b_u_rows.gpu_addr);
+                    mm_argtable_set_addr(at, 10, b_u_slots.gpu_addr);
+                    mm_argtable_set_addr(at, 11, b_u_num.gpu_addr);
+                    mm_argtable_set_addr(at, 12, b_moe_act_dec.gpu_addr);
+                    mm_argtable_set_addr(at, 13, mpa);
+                    mm_enc_set_pipeline(ctx, p_moe_up_dedup_r6);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg_indirect(ctx, b_ind_up.gpu_addr, 128, 1, 1);
+                }
+                if (ecfg.r6_moe_split_th < 999) {
+                    mm_argtable_set_addr(at2, 0, b_x_norm.gpu_addr);
+                    mm_argtable_set_addr(at2, 1, lw.sw_gate.w);
+                    mm_argtable_set_addr(at2, 2, lw.sw_gate.s);
+                    mm_argtable_set_addr(at2, 3, lw.sw_gate.b);
+                    mm_argtable_set_addr(at2, 4, lw.sw_up.w);
+                    mm_argtable_set_addr(at2, 5, lw.sw_up.s);
+                    mm_argtable_set_addr(at2, 6, lw.sw_up.b);
+                    mm_argtable_set_addr(at2, 7, b_u_rows.gpu_addr);
+                    mm_argtable_set_addr(at2, 8, b_u_slots.gpu_addr);
+                    mm_argtable_set_addr(at2, 9, b_hi_exp.gpu_addr);
+                    mm_argtable_set_addr(at2, 10, b_hi_m0.gpu_addr);
+                    mm_argtable_set_addr(at2, 11, b_hi_mc.gpu_addr);
+                    mm_argtable_set_addr(at2, 12, b_moe_act_dec.gpu_addr);
+                    mm_enc_set_pipeline(ctx, p_moe_up_nax16_db_r6);
+                    mm_enc_set_argtable(ctx, at2);
+                    mm_enc_dispatch_tg_indirect(ctx, b_ind_hi_up.gpu_addr, 64, 1, 1);
+                }
+                mm_enc_barrier(ctx);
+
+                // Concurrent Down wave: light experts on GEMV + heavy experts on BM=16 NAX16 DB!
+                if (ecfg.r6_moe_split_th > 0) {
+                    mm_argtable_set_addr(at, 0, b_moe_act_dec.gpu_addr);
+                    mm_argtable_set_addr(at, 1, lw.sw_down.w);
+                    mm_argtable_set_addr(at, 2, lw.sw_down.s);
+                    mm_argtable_set_addr(at, 3, lw.sw_down.b);
+                    mm_argtable_set_addr(at, 4, b_u_exp.gpu_addr);
+                    mm_argtable_set_addr(at, 5, b_u_cnt.gpu_addr);
+                    mm_argtable_set_addr(at, 6, b_u_slots.gpu_addr);
+                    mm_argtable_set_addr(at, 7, b_u_scores.gpu_addr);
+                    mm_argtable_set_addr(at, 8, b_u_num.gpu_addr);
+                    mm_argtable_set_addr(at, 9, b_moe_yslot.gpu_addr);
+                    mm_argtable_set_addr(at, 10, mpa);
+                    mm_enc_set_pipeline(ctx, p_moe_dn_dedup_r6);
+                    mm_enc_set_argtable(ctx, at);
+                    mm_enc_dispatch_tg_indirect(ctx, b_ind_dn.gpu_addr, 128, 1, 1);
+                }
+                if (ecfg.r6_moe_split_th < 999) {
+                    mm_argtable_set_addr(at2, 0, b_moe_act_dec.gpu_addr);
+                    mm_argtable_set_addr(at2, 1, lw.sw_down.w);
+                    mm_argtable_set_addr(at2, 2, lw.sw_down.s);
+                    mm_argtable_set_addr(at2, 3, lw.sw_down.b);
+                    mm_argtable_set_addr(at2, 4, b_u_slots.gpu_addr);
+                    mm_argtable_set_addr(at2, 5, b_u_scores.gpu_addr);
+                    mm_argtable_set_addr(at2, 6, b_hi_exp.gpu_addr);
+                    mm_argtable_set_addr(at2, 7, b_hi_m0.gpu_addr);
+                    mm_argtable_set_addr(at2, 8, b_hi_mc.gpu_addr);
+                    mm_argtable_set_addr(at2, 9, b_moe_yslot.gpu_addr);
+                    mm_enc_set_pipeline(ctx, p_moe_dn_nax16_db_r6);
+                    mm_enc_set_argtable(ctx, at2);
+                    mm_enc_dispatch_tg_indirect(ctx, b_ind_hi_dn.gpu_addr, 64, 1, 1);
+                }
+                mm_enc_barrier(ctx);
+
                 // Fused combine + shared + residual + next layer input_norm!
                 {
                     struct CnP { uint32_t R, H, has_next; float eps; } cp{B, H, next_input_norm ? 1u : 0u, c.rms_norm_eps};
@@ -1710,8 +1947,8 @@ public:
         uint32_t H = c.hidden_size;
         uint32_t kv_stride = ecfg.max_ctx * 576u;
         uint32_t idx_stride = ecfg.max_ctx * 128u;
-        uint64_t kv_addr = kv_layers[lw.layer_idx].gpu_addr;
-        uint64_t idx_addr = (lw.indexer_slot >= 0) ? idx_layers[lw.indexer_slot].gpu_addr : kv_addr;
+        uint64_t kv_addr = kv_ptrs_addr(lw.layer_idx);
+        uint64_t idx_addr = (lw.indexer_slot >= 0) ? idx_ptrs_addr((uint32_t)lw.indexer_slot) : kv_addr;
 
         memcpy(b_tok_ids.cpu_ptr, tok_ids, B * sizeof(int32_t));
         memcpy(b_pos_ids.cpu_ptr, pos_ids, B * sizeof(uint32_t));
@@ -1800,15 +2037,15 @@ public:
     // --- Move 37 R3: Single-CB GPU DMA Prefix Cache Save / Restore (~2ms for 16K vs ~45ms CPU memcpy!) ---
 
     void restore_prefix_to_slot(uint32_t slot, const GpuPrefixSlot& pe) {
+        ensure_slot_kv(slot, pe.n_tok + 512u);
         const auto& c = weights.cfg;
         uint32_t n_kv = c.num_layers + (weights.has_mtp ? 1u : 0u);
         uint32_t n_idx = c.num_full_indexers + (weights.has_mtp ? 1u : 0u);
-        size_t kv_slot_bytes = (size_t)ecfg.max_ctx * 576ull * 2ull;
-        size_t idx_slot_bytes = (size_t)ecfg.max_ctx * 128ull * 2ull;
         size_t kv_copy = (size_t)pe.n_tok * 576ull * 2ull;
         size_t idx_copy = (size_t)pe.n_tok * 128ull * 2ull;
         MMBuffer* pool = prefix_cache.pool_buf();
         if (!pool) return;
+        const auto& ks = kv_slots[slot];
 
         mm_cmd_set_bank(ctx, 0);
         mm_cmd_begin(ctx);
@@ -1818,7 +2055,7 @@ public:
             if (len > 0) {
                 mm_enc_copy_buf(ctx,
                     pool, pe.kv_base_off + (size_t)l * prefix_cache.kv_layer_stride(),
-                    kv_layers[l].buf, kv_layers[l].offset + (size_t)slot * kv_slot_bytes, len);
+                    ks.kv[l].buf, ks.kv[l].offset, len);
             }
         }
         for (uint32_t l = 0; l < n_idx; ++l) {
@@ -1826,7 +2063,7 @@ public:
             if (len > 0) {
                 mm_enc_copy_buf(ctx,
                     pool, pe.idx_base_off + (size_t)l * prefix_cache.idx_layer_stride(),
-                    idx_layers[l].buf, idx_layers[l].offset + (size_t)slot * idx_slot_bytes, len);
+                    ks.idx[l].buf, ks.idx[l].offset, len);
             }
         }
         mm_enc_end(ctx);
@@ -1847,11 +2084,10 @@ public:
         const auto& c = weights.cfg;
         uint32_t n_kv = c.num_layers + (weights.has_mtp ? 1u : 0u);
         uint32_t n_idx = c.num_full_indexers + (weights.has_mtp ? 1u : 0u);
-        size_t kv_slot_bytes = (size_t)ecfg.max_ctx * 576ull * 2ull;
-        size_t idx_slot_bytes = (size_t)ecfg.max_ctx * 128ull * 2ull;
         size_t kv_copy = (size_t)n_tok * 576ull * 2ull;
         size_t idx_copy = (size_t)n_tok * 128ull * 2ull;
         MMBuffer* pool = prefix_cache.pool_buf();
+        const auto& ks = kv_slots[slot];
 
         mm_cmd_set_bank(ctx, 0);
         mm_cmd_begin(ctx);
@@ -1860,7 +2096,7 @@ public:
             size_t len = (l == c.num_layers) ? ((size_t)n_mtp * 576ull * 2ull) : kv_copy;
             if (len > 0) {
                 mm_enc_copy_buf(ctx,
-                    kv_layers[l].buf, kv_layers[l].offset + (size_t)slot * kv_slot_bytes,
+                    ks.kv[l].buf, ks.kv[l].offset,
                     pool, pe->kv_base_off + (size_t)l * prefix_cache.kv_layer_stride(), len);
             }
         }
@@ -1868,7 +2104,7 @@ public:
             size_t len = (l == c.num_full_indexers) ? ((size_t)n_mtp * 128ull * 2ull) : idx_copy;
             if (len > 0) {
                 mm_enc_copy_buf(ctx,
-                    idx_layers[l].buf, idx_layers[l].offset + (size_t)slot * idx_slot_bytes,
+                    ks.idx[l].buf, ks.idx[l].offset,
                     pool, pe->idx_base_off + (size_t)l * prefix_cache.idx_layer_stride(), len);
             }
         }
@@ -1902,6 +2138,7 @@ public:
     // Prefill prompt into `slot`, returning first sampled token (and leaving slot_last_h ready for MTP!)
     int32_t prefill(uint32_t slot, const int32_t* prompt_ids, uint32_t prompt_len,
                     const SampleParams& sp = SampleParams{}, uint32_t* out_cached_toks = nullptr) {
+        ensure_slot_kv(slot, prompt_len + 512u);
         const auto& c = weights.cfg;
         uint32_t H = c.hidden_size;
         auto& st = streams[slot];
@@ -2017,7 +2254,7 @@ public:
         st.mtp_pend_n = 1;
         st.mtp_pend_toks[0] = tok;
         st.mtp_pend_pos[0] = prompt_len - 1u;
-        memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * MAX_DEC_B * H * 2ull,
+        memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * SYNC_CAP * H * 2ull,
                (uint8_t*)b_slot_last_h.cpu_ptr + (size_t)slot * H * 2ull, (size_t)H * 2ull);
         return tok;
     }
@@ -2075,6 +2312,7 @@ public:
         uint32_t off = 0u;
         for (uint32_t k = 0; k < n; ++k) {
             uint32_t sl = slots[k];
+            ensure_slot_kv(sl, lens[k] + 512u);
             auto& st = streams[sl];
             st.active = true;
             st.pos = 0; st.mtp_pos = 0; st.has_last_h = false;
@@ -2100,10 +2338,11 @@ public:
 
         for (uint32_t k = 0; k < n; ++k) {
             uint32_t sl = slots[k];
+            ensure_slot_kv(sl, lens[k] + 512u);
             auto& st = streams[sl];
             memcpy((uint8_t*)b_slot_last_h.cpu_ptr + (size_t)sl * H * 2ull,
                    (uint8_t*)b_h_norm.cpu_ptr + (size_t)last_rows[k] * H * 2ull, (size_t)H * 2ull);
-            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * MAX_DEC_B * H * 2ull,
+            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * SYNC_CAP * H * 2ull,
                    (uint8_t*)b_slot_last_h.cpu_ptr + (size_t)sl * H * 2ull, (size_t)H * 2ull);
             int32_t tok = (sps[k].temperature <= 1e-6f)
                 ? (all_greedy ? ((int32_t*)b_am_out.cpu_ptr)[k]
@@ -2156,6 +2395,7 @@ public:
     // Pure AR 1-token decode step (for parity baseline & MTP=0)
     int32_t decode_step_ar(uint32_t slot) {
         auto& st = streams[slot];
+        ensure_slot_kv(slot, st.pos + 32u);
         uint32_t pos = st.pos;
         int32_t tok_in = st.last_tok;
         bool greedy = (st.sp.temperature <= 1e-6f);
@@ -2173,7 +2413,7 @@ public:
         st.mtp_pend_n = 1;
         st.mtp_pend_toks[0] = tok;
         st.mtp_pend_pos[0] = pos;
-        memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * MAX_DEC_B * c.hidden_size * 2ull,
+        memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * SYNC_CAP * c.hidden_size * 2ull,
                b_h_norm.cpu_ptr, (size_t)c.hidden_size * 2ull);
         stats.total_steps++;
         stats.total_tokens++;
@@ -2183,6 +2423,7 @@ public:
     // Lossless MTP speculative decode step (K=1..4): Fused Sync+Draft0 + Single-CB Greedy Draft+Verify!
     int decode_step_mtp(uint32_t slot, int32_t* out_toks, int max_out, int k_override = -1) {
         auto& st = streams[slot];
+        ensure_slot_kv(slot, st.pos + 32u);
         int K = (k_override >= 0) ? k_override : (int)ecfg.mtp_k;
         // Keep T>0 c1 capped at K=3 (B<=4) to stay strictly on lean B<=4 kernels (avoids +13.3ms B=5 _hi cliff!)
         if (!weights.has_mtp || K <= 0 || max_out <= 1 || st.pos + (uint32_t)K + 2u >= ecfg.max_ctx) {
@@ -2204,8 +2445,9 @@ public:
         int n_draft = 0;
         bool used_pld = false;
         if (greedy && ecfg.use_pld) {
-            int pld_n = st.pld.try_draft(st.last_tok, std::min(K + 1, 6), drafts);
-            if (pld_n >= K) {
+            int pld_max = std::min(11, max_out - 1);
+            int pld_n = st.pld.try_draft(st.last_tok, pld_max, drafts);
+            if (pld_n >= 4) {
                 n_draft = pld_n;
                 used_pld = true;
             }
@@ -2216,11 +2458,11 @@ public:
             st.mtp_pend_n = 1;
             st.mtp_pend_toks[0] = st.last_tok;
             st.mtp_pend_pos[0] = old_pos - 1u;
-            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * MAX_DEC_B * H * 2ull,
+            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * SYNC_CAP * H * 2ull,
                    (uint8_t*)b_slot_last_h.cpu_ptr + (size_t)slot * H * 2ull, (size_t)H * 2ull);
         }
 
-        uint64_t sync_h_addr = b_slot_sync_h.gpu_addr + (uint64_t)slot * MAX_DEC_B * H * 2ull;
+        uint64_t sync_h_addr = b_slot_sync_h.gpu_addr + (uint64_t)slot * SYNC_CAP * H * 2ull;
         bool use_draft_head = greedy && ecfg.use_draft_head && (weights.draft_head_rows > 0);
         SparseDist draft_dists[8];
         float draft_confs[16] = {};
@@ -2563,7 +2805,7 @@ public:
 
         if (!used_pld) {
             // Prior pending rows were just synced by Draft 0; queue exact target b_h_norm[0..n_acc-1] for next step!
-            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * MAX_DEC_B * H * 2ull,
+            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)slot * SYNC_CAP * H * 2ull,
                    b_h_norm.cpu_ptr, (size_t)n_acc * H * 2ull);
             st.mtp_pend_n = (uint32_t)n_acc;
             for (int j = 0; j < n_acc; ++j) {
@@ -2571,13 +2813,13 @@ public:
                 st.mtp_pend_pos[j] = old_pos + (uint32_t)j;
             }
         } else {
-            // PLD skipped Draft 0; append to pending sync buffer (flush if exceeding MAX_DEC_B)
-            if (st.mtp_pend_n + (uint32_t)n_acc > MAX_DEC_B) {
+            // PLD skipped Draft 0; append to pending sync buffer (flush if exceeding SYNC_CAP)
+            if (st.mtp_pend_n + (uint32_t)n_acc > SYNC_CAP) {
                 uint32_t ps[16]; for (uint32_t j = 0; j < st.mtp_pend_n; ++j) ps[j] = slot;
                 forward_mtp_kv_only(st.mtp_pend_n, st.mtp_pend_toks, st.mtp_pend_pos, ps, sync_h_addr);
                 st.mtp_pend_n = 0;
             }
-            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + ((size_t)slot * MAX_DEC_B + st.mtp_pend_n) * H * 2ull,
+            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + ((size_t)slot * SYNC_CAP + st.mtp_pend_n) * H * 2ull,
                    b_h_norm.cpu_ptr, (size_t)n_acc * H * 2ull);
             for (int j = 0; j < n_acc; ++j) {
                 st.mtp_pend_toks[st.mtp_pend_n + j] = out_toks[j];
@@ -2608,6 +2850,7 @@ public:
         uint32_t pos[MAX_DEC_B];
         bool all_greedy = true;
         for (uint32_t i = 0; i < n_active; ++i) {
+            ensure_slot_kv(active_slots[i], streams[active_slots[i]].pos + 32u);
             auto& st = streams[active_slots[i]];
             toks[i] = st.last_tok;
             pos[i] = st.pos;
@@ -2763,16 +3006,18 @@ public:
         return true;
     }
 
-    // Move 37 R2: Batched Multi-Stream Speculative MTP with Lazy Fused Sync+Draft0
-    // + Multi-Stream Marginal-Cost Bayes-Optimal R* Pruner (k_s in 0..c4_mtp_k, T=0 AND lossless T>0!)
-    // Returns up to 4 tokens per stream in out_toks[4][4], out_counts[4].
+    // Move 37 R6: Batched Multi-Stream Speculative MTP (c2..c16!) with Lazy Fused Sync+Draft0
+    // + Physics-Exact Concave Per-Stream Bayes-Optimal R* Pruner (k_s in 0..c4_mtp_k, T=0 AND lossless T>0!)
     bool decode_batch_mtp_bayes(const uint32_t* active_slots, uint32_t n_active,
-                                int32_t out_toks[4][4], int out_counts[4]) {
-        if (!weights.has_mtp || n_active == 0 || ecfg.c4_mtp_k == 0) {
-            int32_t tmp[4];
+                                int32_t (*out_toks)[4], int* out_counts) {
+        if (!weights.has_mtp || n_active == 0 || n_active > MAX_SLOTS_CAP || ecfg.c4_mtp_k == 0) {
+            int32_t tmp[MAX_SLOTS_CAP];
             if (!decode_batch_ar(active_slots, n_active, tmp)) return false;
             for (uint32_t i = 0; i < n_active; ++i) { out_toks[i][0] = tmp[i]; out_counts[i] = 1; }
             return true;
+        }
+        for (uint32_t i = 0; i < n_active; ++i) {
+            ensure_slot_kv(active_slots[i], streams[active_slots[i]].pos + 32u);
         }
         const auto& c = weights.cfg;
         uint32_t H = c.hidden_size;
@@ -2786,7 +3031,7 @@ public:
         int32_t sync_toks[MAX_DEC_B];
         uint32_t sync_pos[MAX_DEC_B];
         uint32_t sync_slots[MAX_DEC_B];
-        uint32_t last_row_of[4] = {};
+        uint32_t last_row_of[MAX_SLOTS_CAP] = {};
         uint32_t n_sync_tot = 0;
         uint32_t max_mpos = 0;
 
@@ -2797,17 +3042,16 @@ public:
                 st.mtp_pend_n = 1;
                 st.mtp_pend_toks[0] = st.last_tok;
                 st.mtp_pend_pos[0] = st.pos - 1u;
-                memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * MAX_DEC_B * H * 2ull,
+                memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * SYNC_CAP * H * 2ull,
                        (uint8_t*)b_slot_last_h.cpu_ptr + (size_t)sl * H * 2ull, (size_t)H * 2ull);
             }
             if (n_sync_tot + st.mtp_pend_n > MAX_DEC_B) {
-                // Flush overflow stream's older sync rows cleanly so we never exceed MAX_DEC_B
-                uint32_t ps[16]; for (uint32_t j = 0; j < st.mtp_pend_n - 1u; ++j) ps[j] = sl;
+                uint32_t ps[SYNC_CAP]; for (uint32_t j = 0; j < st.mtp_pend_n - 1u; ++j) ps[j] = sl;
                 if (st.mtp_pend_n > 1u) {
-                    forward_mtp(st.mtp_pend_n - 1u, st.mtp_pend_toks, st.mtp_pend_pos, ps,
-                                b_slot_sync_h.gpu_addr + (uint64_t)sl * MAX_DEC_B * H * 2ull, 0, false, false);
-                    memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * MAX_DEC_B * H * 2ull,
-                           (uint8_t*)b_slot_sync_h.cpu_ptr + ((size_t)sl * MAX_DEC_B + st.mtp_pend_n - 1u) * H * 2ull,
+                    forward_mtp_kv_only(st.mtp_pend_n - 1u, st.mtp_pend_toks, st.mtp_pend_pos, ps,
+                                        b_slot_sync_h.gpu_addr + (uint64_t)sl * SYNC_CAP * H * 2ull);
+                    memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * SYNC_CAP * H * 2ull,
+                           (uint8_t*)b_slot_sync_h.cpu_ptr + ((size_t)sl * SYNC_CAP + st.mtp_pend_n - 1u) * H * 2ull,
                            (size_t)H * 2ull);
                     st.mtp_pend_toks[0] = st.mtp_pend_toks[st.mtp_pend_n - 1u];
                     st.mtp_pend_pos[0] = st.mtp_pend_pos[st.mtp_pend_n - 1u];
@@ -2815,7 +3059,7 @@ public:
                 }
             }
             memcpy((uint8_t*)b_mtp_h_in.cpu_ptr + (size_t)n_sync_tot * H * 2ull,
-                   (uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * MAX_DEC_B * H * 2ull,
+                   (uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * SYNC_CAP * H * 2ull,
                    (size_t)st.mtp_pend_n * H * 2ull);
             for (uint32_t j = 0; j < st.mtp_pend_n; ++j) {
                 sync_toks[n_sync_tot] = st.mtp_pend_toks[j];
@@ -2867,10 +3111,10 @@ public:
         mm_enc_end(ctx);
         if (mm_cmd_submit_and_wait(ctx, nullptr) != 0) return false;
 
-        int32_t drafts[4][3] = {};
-        float confs[4][3] = {};
-        uint32_t avail[4] = {};
-        SparseDist draft_dists[4][3];
+        int32_t drafts[MAX_SLOTS_CAP][3] = {};
+        float confs[MAX_SLOTS_CAP][3] = {};
+        uint32_t avail[MAX_SLOTS_CAP] = {};
+        SparseDist draft_dists[MAX_SLOTS_CAP][3];
 
         for (uint32_t i = 0; i < n_active; ++i) {
             uint32_t sl = active_slots[i];
@@ -2894,10 +3138,10 @@ public:
             memcpy(b_mtp_chain_h.cpu_ptr, b_x_norm.cpu_ptr, (size_t)n_active * H * 2ull);
         }
 
-        // 2. Move 37 R3: Multi-Step Batched Draft d = 1..max_k-1 (supports c4_mtp_k=2 AND 3!)
+        // 2. Multi-Step Batched Draft d = 1..max_k-1 (supports c2..c16, K=2 AND 3!)
         for (uint32_t d = 1u; d < max_k; ++d) {
-            uint32_t hi_idx[4], hi_slots[4], hi_pos[4];
-            int32_t hi_toks[4];
+            uint32_t hi_idx[MAX_SLOTS_CAP], hi_slots[MAX_SLOTS_CAP], hi_pos[MAX_SLOTS_CAP];
+            int32_t hi_toks[MAX_SLOTS_CAP];
             uint32_t n_hi = 0;
             for (uint32_t i = 0; i < n_active; ++i) {
                 uint32_t sl = active_slots[i];
@@ -2952,18 +3196,20 @@ public:
         }
         double t_draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
-        // 3. Move 37 R5: Global-Argmax Concave Heterogeneous Per-Stream Bayes Allocator (100% lossless!)
-        uint32_t k_sel[4] = {};
+        // 3. Move 37 R6: Global-Argmax Concave Heterogeneous Per-Stream Bayes Allocator (c2..c16, B<=64!)
+        uint32_t k_sel[MAX_SLOTS_CAP] = {};
         uint32_t M_tot = n_active;
         if (ecfg.bayes_prune_mode > 0) {
-            float surv[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-            uint32_t k_cur[4] = {};
-            uint32_t order_s[16];
+            float surv[MAX_SLOTS_CAP];
+            uint32_t k_cur[MAX_SLOTS_CAP] = {};
+            for (uint32_t i = 0; i < n_active; ++i) surv[i] = 1.0f;
+            uint32_t order_s[MAX_DEC_B];
             float sum_emit = (float)n_active;
             float best_rate = sum_emit / ((float)t_draft_ms + pred_c4_verify_ms(n_active, n_active));
             uint32_t best_steps = 0u;
             uint32_t steps = 0u;
-            while (n_active + steps < MAX_DEC_B) {
+            uint32_t b_cap = (n_active <= 4u) ? 16u : MAX_DEC_B;
+            while (n_active + steps < b_cap) {
                 int best_i = -1;
                 float best_delta = 0.0f;
                 for (uint32_t i = 0; i < n_active; ++i) {
@@ -3005,7 +3251,7 @@ public:
         int32_t v_toks[MAX_DEC_B];
         uint32_t v_pos[MAX_DEC_B];
         uint32_t v_slots[MAX_DEC_B];
-        uint32_t v_off[4] = {};
+        uint32_t v_off[MAX_SLOTS_CAP] = {};
         uint32_t cur_r = 0;
         for (uint32_t i = 0; i < n_active; ++i) {
             uint32_t sl = active_slots[i];
@@ -3099,7 +3345,7 @@ public:
             out_counts[i] = n_acc;
             memcpy((uint8_t*)b_slot_last_h.cpu_ptr + (size_t)sl * H * 2ull,
                    (uint8_t*)b_h_norm.cpu_ptr + (size_t)(ro + n_acc - 1) * H * 2ull, (size_t)H * 2ull);
-            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * MAX_DEC_B * H * 2ull,
+            memcpy((uint8_t*)b_slot_sync_h.cpu_ptr + (size_t)sl * SYNC_CAP * H * 2ull,
                    (uint8_t*)b_h_norm.cpu_ptr + (size_t)ro * H * 2ull, (size_t)n_acc * H * 2ull);
             st.mtp_pend_n = (uint32_t)n_acc;
             for (int j = 0; j < n_acc; ++j) {
@@ -3123,8 +3369,8 @@ public:
         const auto& lw = weights.layers[l_idx];
         const auto& c = weights.cfg;
         uint32_t kv_stride = ecfg.max_ctx * 576u, idx_stride = ecfg.max_ctx * 128u;
-        uint64_t kv_addr = kv_layers[lw.layer_idx].gpu_addr;
-        uint64_t idx_addr = idx_layers[lw.indexer_slot].gpu_addr;
+        uint64_t kv_addr = kv_ptrs_addr(lw.layer_idx);
+        uint64_t idx_addr = idx_ptrs_addr((uint32_t)lw.indexer_slot);
         std::vector<uint32_t> pos_v(B), slot_v(B, 0);
         for (uint32_t i = 0; i < B; ++i) pos_v[i] = start_pos + i;
         memcpy(b_pos_ids.cpu_ptr, pos_v.data(), B * sizeof(uint32_t));
@@ -3166,7 +3412,7 @@ public:
             mm_enc_set_argtable(ctx, at);
             if (B <= 4u) { mm_enc_set_pipeline(ctx, p_mla_absorb_dec); mm_enc_dispatch_tg(ctx, 2048, 1, 1, 128, 1, 1); }
             else if (B <= 16u) { mm_enc_set_pipeline(ctx, p_mla_absorb_dec_hi); mm_enc_dispatch_tg(ctx, 2048, 1, 1, 128, 1, 1); }
-            else if (B <= 32u) { mm_enc_set_pipeline(ctx, p_mla_absorb); mm_enc_dispatch_tg(ctx, 512, (B + 7u) >> 3, 1, 128, 1, 1); }
+            else if (B <= 32u) { mm_enc_set_pipeline(ctx, p_mla_absorb_nax); mm_enc_dispatch_tg(ctx, 8, (B + 63u) >> 6, 64, 128, 1, 1); }
             else if (ecfg.r4_mla_proj) { mm_enc_set_pipeline(ctx, p_mla_absorb_seg128); mm_enc_dispatch_tg(ctx, 8, (B + 127u) >> 7, 64, 256, 1, 1); }
             else { mm_enc_set_pipeline(ctx, p_mla_absorb_nax); mm_enc_dispatch_tg(ctx, 8, (B + 63u) >> 6, 64, 128, 1, 1); }
         });
@@ -3184,9 +3430,9 @@ public:
                     mm_argtable_set_addr(at, 2, idx_addr); mm_argtable_set_addr(at, 3, b_pos_ids.gpu_addr);
                     mm_argtable_set_addr(at, 4, b_slot_ids.gpu_addr); mm_argtable_set_addr(at, 5, b_idx_scores.gpu_addr);
                     mm_argtable_set_addr(at, 6, pa);
-                    if (false && blk >= 4u) {
-                        mm_enc_set_pipeline(ctx, p_mla_idx_score_4r); mm_enc_set_argtable(ctx, at);
-                        mm_enc_dispatch_tg(ctx, (max_pos + 1u + 63u) >> 6, (blk + 3u) >> 2, 1, 128, 1, 1); mm_enc_barrier(ctx);
+                    if (ecfg.r6_idx_nax && blk >= 16u) {
+                        mm_enc_set_pipeline(ctx, p_mla_idx_score_r6); mm_enc_set_argtable(ctx, at);
+                        mm_enc_dispatch_tg(ctx, (max_pos + 1u + 63u) >> 6, (blk + 15u) >> 4, 1, 256, 1, 1); mm_enc_barrier(ctx);
                     } else {
                         mm_enc_set_pipeline(ctx, p_mla_idx_score); mm_enc_set_argtable(ctx, at);
                         mm_enc_dispatch_tg(ctx, (max_pos + 1u + 63u) >> 6, blk, 1, 128, 1, 1); mm_enc_barrier(ctx);
@@ -3214,6 +3460,7 @@ public:
                     mm_enc_dispatch_tg(ctx, 64, B, 1, 128, 1, 1);
                 } else {
                     uint32_t n_splits = (eff_kv <= 512u ? 4u : (eff_kv <= 1024u ? 8u : 16u));
+                    n_splits = std::min(n_splits, std::max(1u, MAX_SDPA_SLICES / B));
                     struct SplitP { uint32_t B, kvs, tk, ns; float sc; } p{B, kv_stride, c.idx_topk, n_splits, 0.0625f};
                     uint64_t pa = mm_push_constants(ctx, &p, sizeof(p));
                     mm_argtable_set_addr(at, 0, b_q_lat.gpu_addr); mm_argtable_set_addr(at, 1, kv_addr);
@@ -3249,7 +3496,7 @@ public:
             mm_enc_set_argtable(ctx, at);
             if (B <= 4u) { mm_enc_set_pipeline(ctx, p_mla_unembed_dec); mm_enc_dispatch_tg(ctx, 1024, 1, 1, 128, 1, 1); }
             else if (B <= 16u) { mm_enc_set_pipeline(ctx, p_mla_unembed_dec_hi); mm_enc_dispatch_tg(ctx, 1024, 1, 1, 128, 1, 1); }
-            else if (B <= 32u) { mm_enc_set_pipeline(ctx, p_mla_unembed); mm_enc_dispatch_tg(ctx, 256, (B + 7u) >> 3, 1, 128, 1, 1); }
+            else if (B <= MAX_DEC_B) { mm_enc_set_pipeline(ctx, p_mla_unembed_nax); mm_enc_dispatch_tg(ctx, 4, (B + 63u) >> 6, 64, 128, 1, 1); }
             else if (ecfg.r4_mla_proj) { mm_enc_set_pipeline(ctx, p_mla_unembed_seg128); mm_enc_dispatch_tg(ctx, 4, (B + 127u) >> 7, 64, 256, 1, 1); }
             else { mm_enc_set_pipeline(ctx, p_mla_unembed_nax); mm_enc_dispatch_tg(ctx, 4, (B + 63u) >> 6, 64, 128, 1, 1); }
         });
@@ -3264,8 +3511,8 @@ public:
     void profile_r5_nonabs(int l_idx, uint32_t B, uint32_t start_pos) {
         const auto& lw = weights.layers[l_idx];
         const auto& c = weights.cfg;
-        uint32_t kv_stride = ecfg.max_ctx * 576u;
-        uint64_t kv_addr = kv_layers[lw.layer_idx].gpu_addr;
+        uint32_t kv_stride = 0u;
+        uint64_t kv_addr = kv_slot_addr(lw.layer_idx, 0u);
         std::vector<uint32_t> pos_v(B), slot_v(B, 0);
         for (uint32_t i = 0; i < B; ++i) pos_v[i] = start_pos + i;
         memcpy(b_pos_ids.cpu_ptr, pos_v.data(), B * sizeof(uint32_t));

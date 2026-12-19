@@ -231,6 +231,162 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (mode == "r6w2") {
+        printf("\n=== MOVE 37 R6 WAVE 2 A/B: SPLIT-K B=17..64 + NAX ABS/UNEMB + 2-WAY KB INDEXER + C4/C8/C16 ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096), p16k(16384);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+        for (uint32_t i = 0; i < 16384; ++i) p16k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+
+        // 1. 2-way kb Indexer A/B at 4K & 16K
+        eng.ecfg.r6_idx_nax = false;
+        double t4_0 = now_s(); int32_t r4 = eng.prefill(0, p4k.data(), 4096, sp); double dt4_r5 = now_s() - t4_0;
+        double t16_0 = now_s(); int32_t r16 = eng.prefill(0, p16k.data(), 16384, sp); double dt16_r5 = now_s() - t16_0;
+        eng.ecfg.r6_idx_nax = true;
+        eng.profile_layer(6, 4096, 0);
+        eng.profile_layer(6, 8252, 0);
+        eng.profile_layer(6, 8252, 8252);
+        double t4_1 = now_s(); int32_t g4 = eng.prefill(0, p4k.data(), 4096, sp); double dt4_r6 = now_s() - t4_1;
+        double t16_1 = now_s(); int32_t g16 = eng.prefill(0, p16k.data(), 16384, sp); double dt16_r6 = now_s() - t16_1;
+        printf("  [4K  E2E] R5=%.1f (%.2fs, %d) | R6_idx2=%.1f (%.2fs, %d, %s)\n", 4096.0/dt4_r5, dt4_r5, r4, 4096.0/dt4_r6, dt4_r6, g4, g4==r4?"PASS":"DIFF");
+        printf("  [16K E2E] R5=%.1f (%.2fs, %d) | R6_idx2=%.1f (%.2fs, %d, %s)\n", 16384.0/dt16_r5, dt16_r5, r16, 16384.0/dt16_r6, dt16_r6, g16, g16==r16?"PASS":"DIFF");
+
+        // 2. B=16..64 Split-K + NAX abs/unemb + Count-Split MoE profile + exact parity!
+        printf("\n--- 2. B=16..64 Split-K + NAX abs/unemb + Count-Split th=2 Profile ---\n");
+        eng.ecfg.r6_moe_split_th = 2;
+        for (uint32_t vb : {16u, 24u, 32u, 48u, 64u}) eng.profile_layer(6, vb, 128);
+        std::vector<int32_t> p64(64);
+        for (uint32_t i = 0; i < 64; ++i) p64[i] = 1000 + (int32_t)((i * 53u + 7u) % 8000u);
+        for (uint32_t vb : {32u, 64u}) {
+            eng.ecfg.r6_moe_split_th = -1; int32_t r_bm = eng.prefill(0, p64.data(), vb, sp);
+            eng.ecfg.r6_moe_split_th = 2;  int32_t r_sp = eng.prefill(0, p64.data(), vb, sp);
+            printf("  [B=%2u parity] BM128=%d | R6_W2=%d (%s)\n", vb, r_bm, r_sp, r_sp==r_bm?"PASS":"DIFF");
+        }
+
+        // 3. c4 / c8 / c16 Diverse Throughput!
+        printf("\n--- 3. c4 / c8 / c16 Diverse Throughput (R6 Wave 2!) ---\n");
+        eng.ecfg.r6_moe_split_th = 2; eng.ecfg.bayes_prune_mode = 2; eng.ecfg.c4_mtp_k = 3;
+        const int32_t p0[] = {3838, 374, 220, 99419, 353, 220, 99619, 30, 21754, 25};
+        const int32_t p1[] = {10445, 264, 4947, 13027, 4195, 315, 79565, 1667, 5047, 13};
+        const int32_t p2[] = {849, 21435, 1246, 8162, 23244, 38126, 4944, 323, 14658, 13};
+        const int32_t p3[] = {2028, 374, 264, 5977, 1023, 1419, 304, 15249, 389, 1495, 13};
+        const int32_t* ps4[4] = {p0, p1, p2, p3};
+        const uint32_t pl4[4] = {10, 10, 10, 11};
+        for (uint32_t ns : {4u, 8u, 16u}) {
+            uint32_t sls[16];
+            for (uint32_t s = 0; s < ns; ++s) { sls[s] = s; eng.prefill(s, ps4[s & 3u], pl4[s & 3u], sp); }
+            eng.stats = StepStats{};
+            double tm0 = now_s(); int tot_t = 0;
+            int32_t out_b[16][4]; int cnts[16];
+            for (int step = 0; step < 24; ++step) {
+                eng.decode_batch_mtp_bayes(sls, ns, out_b, cnts);
+                for (uint32_t s = 0; s < ns; ++s) tot_t += cnts[s];
+            }
+            double dtm = now_s() - tm0;
+            double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+            printf("  [c%2u Bayes K=3] %.2f agg tok/s (%.2f/s, %d tok in %.2fs, acc=%.1f%%)\n",
+                   ns, tot_t / dtm, (tot_t / (double)ns) / dtm, tot_t, dtm, acc);
+        }
+        return 0;
+    }
+
+    if (mode == "r6ab") {
+        printf("\n=== MOVE 37 R6 WAVE 1 A/B: INDEXER 16R + 16K CHUNK0 NONABS + B=16..64 MOE SPLIT + C4/C8/C16 ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+
+        // 1. Indexer 16-row NAX A/B + 16K Chunk 0 Non-Absorbed A/B + Exact Parity!
+        std::vector<int32_t> p4k(4096), p16k(16384);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+        for (uint32_t i = 0; i < 16384; ++i) p16k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+
+        printf("\n--- 1. Indexer R5 (1r) vs R6 (16r Register-Shuffle NAX) & 16K Non-Abs Chunk0 ---\n");
+        eng.ecfg.r6_idx_nax = false; eng.ecfg.r5_nonabs_max = 4352u;
+        double t0 = now_s(); int32_t ref_4k = eng.prefill(0, p4k.data(), 4096, sp); double dt_r5_4k = now_s() - t0;
+        eng.profile_layer(6, 4096, 0);
+        eng.profile_layer(6, 8252, 0);
+        eng.profile_layer(6, 8252, 8252);
+
+        eng.ecfg.r6_idx_nax = true;
+        printf("  [R6 Indexer=ON (16-row Register-Shuffle NAX)]\n");
+        eng.profile_layer(6, 4096, 0);
+        eng.profile_layer(6, 8252, 0);
+        eng.profile_layer(6, 8252, 8252);
+        eng.profile_r5_nonabs(6, 8252, 0);
+
+        // End-to-end 4K & 16K A/B + exact parity!
+        eng.ecfg.r6_idx_nax = false; eng.ecfg.r5_nonabs_max = 4352u;
+        double t16_r5_0 = now_s(); int32_t ref_16k = eng.prefill(0, p16k.data(), 16384, sp); double dt_r5_16k = now_s() - t16_r5_0;
+
+        eng.ecfg.r6_idx_nax = true; eng.ecfg.r5_nonabs_max = 4352u;
+        double t4_idx_0 = now_s(); int32_t got_4k_idx = eng.prefill(0, p4k.data(), 4096, sp); double dt_idx_4k = now_s() - t4_idx_0;
+        double t16_idx_0 = now_s(); int32_t got_16k_idx = eng.prefill(0, p16k.data(), 16384, sp); double dt_idx_16k = now_s() - t16_idx_0;
+
+        eng.ecfg.r6_idx_nax = true; eng.ecfg.r5_nonabs_max = 8448u;
+        double t16_na_0 = now_s(); int32_t got_16k_na = eng.prefill(0, p16k.data(), 16384, sp); double dt_na_16k = now_s() - t16_na_0;
+
+        printf("  [4K  E2E] R5=%.1f (%.2fs, tok=%d) | R6_idx=%.1f (%.2fs, tok=%d, %s)\n",
+               4096.0/dt_r5_4k, dt_r5_4k, ref_4k, 4096.0/dt_idx_4k, dt_idx_4k, got_4k_idx, got_4k_idx==ref_4k?"PASS":"DIFF");
+        printf("  [16K E2E] R5=%.1f (%.2fs, tok=%d) | R6_idx=%.1f (%.2fs, tok=%d, %s) | R6_idx+NonAbs8K=%.1f (%.2fs, tok=%d, %s)\n",
+               16384.0/dt_r5_16k, dt_r5_16k, ref_16k,
+               16384.0/dt_idx_16k, dt_idx_16k, got_16k_idx, got_16k_idx==ref_16k?"PASS":"DIFF",
+               16384.0/dt_na_16k, dt_na_16k, got_16k_na, got_16k_na==ref_16k?"PASS":"DIFF");
+
+        // 2. B=16..64 MoE Verify A/B (R5 BM=128 vs Pure GEMV vs Count-Split NAX16 DB th=2,3,4) + Parity!
+        printf("\n--- 2. Diverse B=16..64 Layer 6 Profile (BM=128 vs Pure GEMV vs Count-Split NAX16) ---\n");
+        for (int th : {-1, 999, 2, 3, 4}) {
+            eng.ecfg.r6_moe_split_th = th;
+            printf("  >> r6_moe_split_th = %d (%s)\n", th, th < 0 ? "BM=128 prefill" : (th == 999 ? "Pure stride-64 GEMV" : "Count-Split GEMV+NAX16"));
+            for (uint32_t vb : {16u, 24u, 32u, 48u, 64u}) eng.profile_layer(6, vb, 128);
+        }
+
+        // Exact B=32 & B=64 forward parity check (BM=128 vs Pure GEMV vs Split th=2)
+        printf("\n--- 3. Exact B=32 & B=64 MoE Parity Check ---\n");
+        std::vector<int32_t> p64(64);
+        for (uint32_t i = 0; i < 64; ++i) p64[i] = 1000 + (int32_t)((i * 53u + 7u) % 8000u);
+        for (uint32_t vb : {32u, 64u}) {
+            eng.ecfg.r6_moe_split_th = -1;
+            int32_t r_bm128 = eng.prefill(0, p64.data(), vb, sp);
+            eng.ecfg.r6_moe_split_th = 999;
+            int32_t r_gemv  = eng.prefill(0, p64.data(), vb, sp);
+            eng.ecfg.r6_moe_split_th = 2;
+            int32_t r_sp2   = eng.prefill(0, p64.data(), vb, sp);
+            printf("  [B=%2u] BM128=%d | GEMV=%d (%s) | Split2=%d (%s)\n",
+                   vb, r_bm128, r_gemv, r_gemv==r_bm128?"PASS":"DIFF", r_sp2, r_sp2==r_bm128?"PASS":"DIFF");
+        }
+
+        // 4. Multi-slot c4 / c8 / c16 CLI Throughput (Lazy 16 slots!)
+        printf("\n--- 4. Multi-Slot c4 / c8 / c16 Diverse Throughput (16 Lazy Slots!) ---\n");
+        eng.ecfg.r6_moe_split_th = 2;
+        eng.ecfg.bayes_prune_mode = 2;
+        eng.ecfg.c4_mtp_k = 3;
+        const int32_t p0[] = {3838, 374, 220, 99419, 353, 220, 99619, 30, 21754, 25};
+        const int32_t p1[] = {10445, 264, 4947, 13027, 4195, 315, 79565, 1667, 5047, 13};
+        const int32_t p2[] = {849, 21435, 1246, 8162, 23244, 38126, 4944, 323, 14658, 13};
+        const int32_t p3[] = {2028, 374, 264, 5977, 1023, 1419, 304, 15249, 389, 1495, 13};
+        const int32_t* ps4[4] = {p0, p1, p2, p3};
+        const uint32_t pl4[4] = {10, 10, 10, 11};
+        for (uint32_t ns : {4u, 8u, 16u}) {
+            uint32_t sls[16];
+            for (uint32_t s = 0; s < ns; ++s) {
+                sls[s] = s;
+                eng.prefill(s, ps4[s & 3u], pl4[s & 3u], sp);
+            }
+            eng.stats = StepStats{};
+            double tm0 = now_s();
+            int tot_t = 0;
+            int32_t out_b[16][4]; int cnts[16];
+            for (int step = 0; step < 24; ++step) {
+                eng.decode_batch_mtp_bayes(sls, ns, out_b, cnts);
+                for (uint32_t s = 0; s < ns; ++s) tot_t += cnts[s];
+            }
+            double dtm = now_s() - tm0;
+            double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+            printf("  [c%2u Bayes K=3] %.2f agg tok/s (%.2f/s, %d tok in %.2fs, acc=%.1f%%)\n",
+                   ns, tot_t / dtm, (tot_t / (double)ns) / dtm, tot_t, dtm, acc);
+        }
+        return 0;
+    }
+
     if (mode == "r5prof") {
         printf("\n=== MOVE 37 R5 BASELINE PROFILE (DECODE B=1..16 + 4K NONABS + 16K 2x8252) ===\n");
         SampleParams sp; sp.temperature = 0.0f;

@@ -260,7 +260,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[8] = {};
+    int32_t toks[16] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -445,6 +445,27 @@ public:
         }
     }
 
+    // Move 37 R6: Capacity-Aware Lowest-ID Slot Picker!
+    // Always reuses already-allocated / GPU-first-touched slot 0 (32K) for c1 & long-context (4K/16K/warm),
+    // eliminating redundant lazy slot allocations, residency commits (+55ms!), and unnecessary 32K upgrades!
+    uint32_t pick_free_slot(uint32_t need_ctx) {
+        size_t best_idx = 0;
+        bool best_fits = false;
+        uint32_t best_id = UINT32_MAX;
+        for (size_t i = 0; i < free_slots.size(); ++i) {
+            uint32_t id = free_slots[i];
+            bool fits = (id < eng->kv_slots.size() && eng->kv_slots[id].cap_ctx >= need_ctx);
+            if ((fits && !best_fits) || (fits == best_fits && id < best_id)) {
+                best_idx = i;
+                best_fits = fits;
+                best_id = id;
+            }
+        }
+        uint32_t sid = free_slots[best_idx];
+        free_slots.erase(free_slots.begin() + (ptrdiff_t)best_idx);
+        return sid;
+    }
+
     void admit_pending() {
         while (!free_slots.empty()) {
             std::vector<std::shared_ptr<GenRequest>> drained;
@@ -457,10 +478,10 @@ public:
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                // Zero-penalty c1 / full-burst c4 coalescing:
-                // Only wait (up to 4 ms) if OTHER HTTP threads are actively tokenizing right now!
+                // Zero-penalty c1 / full-burst c4/c8/c16 coalescing:
+                // Only wait (up to 25 ms) if OTHER HTTP threads are actively tokenizing right now!
                 if (inflight_tok.load(std::memory_order_acquire) > 0u && pending.size() < free_slots.size()) {
-                    pend_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() {
+                    pend_cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
                         return (inflight_tok.load(std::memory_order_acquire) == 0u) ||
                                (pending.size() >= free_slots.size()) || stop_flag.load();
                     });
@@ -482,7 +503,7 @@ public:
             if (drained.size() >= 2u) {
                 for (auto& r : drained) {
                     uint32_t plen = (uint32_t)r->prompt_ids.size();
-                    if (plen >= 1u && plen <= 512u && batch_rows + plen <= 2048u &&
+                    if (plen >= 1u && plen <= 512u && batch_rows + plen <= 4096u &&
                         !eng->has_prefix_hit(r->prompt_ids.data(), plen)) {
                         batch_rows += plen;
                         batch_reqs.push_back(std::move(r));
@@ -506,10 +527,9 @@ public:
                 SampleParams sps[16];
                 int32_t ftoks[16];
                 for (uint32_t k = 0; k < n; ++k) {
-                    sids[k] = free_slots.front();
-                    free_slots.erase(free_slots.begin());
-                    tptrs[k] = batch_reqs[k]->prompt_ids.data();
                     lens[k] = (uint32_t)batch_reqs[k]->prompt_ids.size();
+                    sids[k] = pick_free_slot(lens[k] + 512u);
+                    tptrs[k] = batch_reqs[k]->prompt_ids.data();
                     sps[k] = batch_reqs[k]->sp;
                     ftoks[k] = -1;
                 }
@@ -521,10 +541,9 @@ public:
 
             for (auto& req : solo_reqs) {
                 if (req->cancelled.load(std::memory_order_relaxed)) continue;
-                uint32_t sid = free_slots.front();
-                free_slots.erase(free_slots.begin());
-                uint32_t cached = 0;
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
+                uint32_t sid = pick_free_slot(plen + 512u);
+                uint32_t cached = 0;
                 int32_t first_tok = eng->prefill(sid, req->prompt_ids.data(), plen, req->sp, &cached);
                 finish_admitted_slot(sid, req, plen, cached, first_tok);
             }
@@ -563,28 +582,28 @@ public:
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[8];
-                int n_em = eng->decode_step_mtp(sid, out_buf, std::min(rem, 8), -1);
+                int32_t out_buf[16];
+                int n_em = eng->decode_step_mtp(sid, out_buf, std::min(rem, 12), -1);
                 sync_stats();
                 if (n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     active.erase(sid);
                     free_slots.push_back(sid);
                 }
             } else {
-                uint32_t sids[4];
+                uint32_t sids[Glm53Engine::MAX_SLOTS_CAP];
                 uint32_t n_act = 0;
                 for (auto& kv : active) {
-                    if (n_act < 4) sids[n_act++] = kv.first;
+                    if (n_act < Glm53Engine::MAX_SLOTS_CAP) sids[n_act++] = kv.first;
                 }
-                int32_t out4[4][4];
-                int cnts[4] = {};
+                int32_t out_b[Glm53Engine::MAX_SLOTS_CAP][4];
+                int cnts[Glm53Engine::MAX_SLOTS_CAP] = {};
                 bool ok = false;
                 if (eng->ecfg.c4_mtp_k == 0 || !eng->weights.has_mtp) {
-                    int32_t tmp[4];
+                    int32_t tmp[Glm53Engine::MAX_SLOTS_CAP];
                     ok = eng->decode_batch_ar(sids, n_act, tmp);
-                    for (uint32_t i = 0; i < n_act; ++i) { out4[i][0] = tmp[i]; cnts[i] = 1; }
+                    for (uint32_t i = 0; i < n_act; ++i) { out_b[i][0] = tmp[i]; cnts[i] = 1; }
                 } else {
-                    ok = eng->decode_batch_mtp_bayes(sids, n_act, out4, cnts);
+                    ok = eng->decode_batch_mtp_bayes(sids, n_act, out_b, cnts);
                 }
                 sync_stats();
                 if (!ok) {
@@ -605,7 +624,7 @@ public:
                 for (uint32_t i = 0; i < n_act; ++i) {
                     uint32_t sid = sids[i];
                     auto& sl = active[sid];
-                    if (handle_tokens(sl, out4[i], cnts[i])) {
+                    if (handle_tokens(sl, out_b[i], cnts[i])) {
                         active.erase(sid);
                         free_slots.push_back(sid);
                     }
@@ -1355,7 +1374,7 @@ int main(int argc, char** argv) {
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8119;
     uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u;
-    uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 4u;
+    uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 16u;
     std::string metallib;
     std::string repo_dir = ".";
 
@@ -1385,26 +1404,32 @@ int main(int argc, char** argv) {
 
     auto t0 = std::chrono::steady_clock::now();
 
+    // Move 37 R6: 3-Way Parallel Cold Start (BpeDetokenizer + TokenizerClient sidecar + 394 GiB Metal weights)!
     BpeDetokenizer detok;
-    if (!detok.load(model_dir + "/tokenizer.json")) {
-        fprintf(stderr, "[http] FATAL: failed to load tokenizer.json from %s\n", model_dir.c_str());
-        return 1;
-    }
-
     TokenizerClient tok_client;
     std::string py_bin = repo_dir + "/.venv/bin/python";
     std::string helper_py = repo_dir + "/tokenizer_helper.py";
-    if (!tok_client.start(py_bin, helper_py, model_dir)) {
-        fprintf(stderr, "[http] FATAL: failed to start tokenizer_helper.py\n");
-        return 1;
-    }
+    bool detok_ok = false, tok_ok = false;
+    std::thread t_detok([&]() { detok_ok = detok.load(model_dir + "/tokenizer.json"); });
+    std::thread t_tok([&]() { tok_ok = tok_client.start(py_bin, helper_py, model_dir); });
 
     Glm53Engine eng;
     EngineConfig cfg;
     cfg.max_ctx = max_ctx;
     cfg.max_slots = slots;
     cfg.defer_prefix_save = true; // Emit-before-save: stream first token BEFORE prefix snapshot!
-    if (!eng.init(model_dir, metallib, cfg)) {
+    bool eng_ok = eng.init(model_dir, metallib, cfg);
+    t_detok.join();
+    t_tok.join();
+    if (!detok_ok) {
+        fprintf(stderr, "[http] FATAL: failed to load tokenizer.json from %s\n", model_dir.c_str());
+        return 1;
+    }
+    if (!tok_ok) {
+        fprintf(stderr, "[http] FATAL: failed to start tokenizer_helper.py\n");
+        return 1;
+    }
+    if (!eng_ok) {
         fprintf(stderr, "[http] FATAL: engine init failed\n");
         return 1;
     }

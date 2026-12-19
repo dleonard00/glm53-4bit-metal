@@ -9,7 +9,7 @@ BUILD_DIR := build
 NATIVE_OBJ := $(BUILD_DIR)/metal_bridge.o
 METALLIB := $(BUILD_DIR)/glm53_4bit.metallib
 METAL_SRC := metal/kernels_glm53_4bit.metal
-METAL_HDR := metal/common.metal metal/kernels_r4.metal
+METAL_HDR := metal/common.metal metal/kernels_r4.metal metal/kernels_r6.metal
 HAS_METAL := $(shell xcrun -sdk macosx -find metal >/dev/null 2>&1 && echo 1 || echo 0)
 
 .PHONY: all binaries metallib clean

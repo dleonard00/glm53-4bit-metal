@@ -672,20 +672,21 @@ kernel void gemm_mlx4_nax_m16_bn32(
     }
 }
 
-// Move 37 R3: Split-K Zero-Spill BM=16 BN=32 BK=64 NAX GEMM for long-K decode/verify M=5..16 (o_proj K=16384, x_proj K=6144!)
-// Grid = (ceil(N/32), SK, 1), TG = (128 = 4 SGs) -> writes partial [SK, M, N] F32!
+// Move 37 R3+R6: Split-K Zero-Spill BM=16 BN=32 BK=64 NAX GEMM for long-K decode/verify M=8..64 (o_proj K=16384, x_proj K=6144!)
+// Grid = (ceil(N/32), SK, ceil(M/16)), TG = (128 = 4 SGs) -> writes partial [SK, M, N] F32!
 struct MlxSkParams { uint32_t M, N, K, flags, SK; };
 
 kernel void gemm_mlx4_nax_m16_bn32_sk(
     device bfloat* A [[buffer(0)]], device const uint32_t* W [[buffer(1)]],
     device const bfloat* S [[buffer(2)]], device const bfloat* B_bias [[buffer(3)]],
     device float* part_out [[buffer(4)]],
-    constant MlxSkParams& p [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
+    constant MlxSkParams& p [[buffer(5)]], uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]
 ) {
     uint num_n = (p.N + 31u) >> 5;
     uint n0 = stripe_tile_id(tgid.x, num_n) * 32u;
     uint sk_id = tgid.y;
-    if (n0 >= p.N || sk_id >= p.SK) return;
+    uint m0 = tgid.z * 16u;
+    if (n0 >= p.N || sk_id >= p.SK || m0 >= p.M) return;
 
     uint k_groups = p.K >> 6; // total 64-elem K tiles
     uint g_per_sk = (k_groups + p.SK - 1u) / p.SK;
@@ -726,7 +727,7 @@ kernel void gemm_mlx4_nax_m16_bn32_sk(
             dst[2] = bfloat4(float4(0.0f)); dst[3] = bfloat4(float4(0.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto mA = tA.slice((int32_t)k0, 0);
+        auto mA = tA.slice((int32_t)k0, (int32_t)m0);
         if (buf == 0u) op.run(mA, tSmW0, cC);
         else           op.run(mA, tSmW1, cC);
         buf ^= 1u;
@@ -738,7 +739,7 @@ kernel void gemm_mlx4_nax_m16_bn32_sk(
         if (cC.is_valid_element(i)) {
             auto idx = cC.get_multidimensional_index(i);
             uint col = n0 + (uint)idx[0];
-            uint row = (uint)idx[1];
+            uint row = m0 + (uint)idx[1];
             if (row < p.M && col < p.N) {
                 part_out[sk_base + (uint64_t)row * p.N + col] = cC[i];
             }
@@ -878,8 +879,8 @@ kernel void mla_prep_kv_idx_write(
     device const uint32_t* pos_ids   [[buffer(6)]], // [B]
     device const uint32_t* slot_ids  [[buffer(7)]], // [B]
     device bfloat* qr_out            [[buffer(8)]], // [B, 2048]
-    device bfloat* kv_cache          [[buffer(9)]], // [n_slots, max_ctx, 576]
-    device bfloat* idx_k_cache       [[buffer(10)]],// [n_slots, max_ctx, 128]
+    device const uint64_t* kv_ptrs   [[buffer(9)]], // [MAX_SLOTS] per-slot kv_cache ptrs
+    device const uint64_t* idx_ptrs  [[buffer(10)]],// [MAX_SLOTS] per-slot idx_k_cache ptrs
     constant MlaPrepParams& p        [[buffer(11)]],
     uint b                           [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]],
@@ -910,7 +911,7 @@ kernel void mla_prep_kv_idx_write(
     float k1 = (float)c_kv[tid * 2u + 1u];
     float ss_kv = block_sum<256>(k0 * k0 + k1 * k1, sbuf, lane, sg);
     float inv_kv = metal::precise::rsqrt(ss_kv / 512.0f + p.mla_eps);
-    device bfloat* kv_dst = kv_cache + (uint64_t)slot * p.kv_stride + (uint64_t)pos * 576u;
+    device bfloat* kv_dst = (device bfloat*)kv_ptrs[slot] + (uint64_t)pos * 576u;
     kv_dst[tid * 2u + 0u] = (bfloat)(k0 * inv_kv * (float)kv_a_norm[tid * 2u + 0u]);
     kv_dst[tid * 2u + 1u] = (bfloat)(k1 * inv_kv * (float)kv_a_norm[tid * 2u + 1u]);
 
@@ -937,7 +938,7 @@ kernel void mla_prep_kv_idx_write(
             ik_tmp[tid] = (float)(bfloat)kn;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        device bfloat* ik_dst = idx_k_cache + (uint64_t)slot * p.idx_stride + (uint64_t)pos * 128u;
+        device bfloat* ik_dst = (device bfloat*)idx_ptrs[slot] + (uint64_t)pos * 128u;
         if (tid < 32u) {
             float x0 = ik_tmp[tid * 2u + 0u];
             float x1 = ik_tmp[tid * 2u + 1u];
@@ -1126,7 +1127,7 @@ struct IdxScoreParams {
 kernel void mla_index_score_nax(
     device bfloat* iq               [[buffer(0)]], // [B_tot, 32, 128]
     device const bfloat* x_proj     [[buffer(1)]], // [B_tot, x_stride] (iw at +2752)
-    device bfloat* idx_k_cache      [[buffer(2)]], // [n_slots, max_ctx, 128]
+    device const uint64_t* idx_ptrs [[buffer(2)]], // [MAX_SLOTS] per-slot idx_k_cache ptrs
     device const uint32_t* pos_ids  [[buffer(3)]], // [B_tot]
     device const uint32_t* slot_ids [[buffer(4)]], // [B_tot]
     device float* scores            [[buffer(5)]], // [B_blk, score_stride]
@@ -1145,7 +1146,7 @@ kernel void mla_index_score_nax(
     uint k_cnt = min(64u, pos + 1u - k0);
 
     device bfloat* qb = iq + (uint64_t)b * 32u * 128u;
-    device bfloat* kb = idx_k_cache + (uint64_t)slot * p.idx_stride + (uint64_t)k0 * 128u;
+    device bfloat* kb = (device bfloat*)idx_ptrs[slot] + (uint64_t)k0 * 128u;
     device const bfloat* wb = x_proj + (uint64_t)b * p.x_stride + 2752u;
 
     threadgroup float smW[32];
@@ -1302,7 +1303,7 @@ struct MlaSdpaSplitParams {
 // Grid = (64, n_splits, B), TG = (128 = 4 SGs, 16 dims/lane for 512 + 2 dims/lane for 64 pe!)
 kernel void mla_latent_sdpa_split(
     device const bfloat* q_lat      [[buffer(0)]], // [B, 64, 576]
-    device const bfloat* kv_cache   [[buffer(1)]], // [n_slots, max_ctx, 576]
+    device const uint64_t* kv_ptrs  [[buffer(1)]], // [MAX_SLOTS] per-slot kv_cache ptrs
     device const int32_t* sel_idx   [[buffer(2)]], // [B, 2048]
     device const uint32_t* pos_ids  [[buffer(3)]], // [B]
     device const uint32_t* slot_ids [[buffer(4)]], // [B]
@@ -1334,7 +1335,7 @@ kernel void mla_latent_sdpa_split(
     float4 q2 = float4(as_type<bfloat4>(qu1.x)), q3 = float4(as_type<bfloat4>(qu1.y));
     float2 qpe = float2(*(device const bfloat2*)(qp + 512u + lane * 2u));
 
-    device const bfloat* kv_base = kv_cache + (uint64_t)slot * p.kv_stride;
+    device const bfloat* kv_base = (device const bfloat*)kv_ptrs[slot];
     device const int32_t* s_row = use_sparse ? (sel_idx + (uint64_t)b * p.topk) : nullptr;
 
     float m = -INFINITY, l = 0.0f;
@@ -1428,7 +1429,7 @@ kernel void mla_latent_sdpa_combine(
 // Grid = (64, B, 1), TG = (128 = 4 SGs)
 kernel void mla_latent_sdpa_direct(
     device const bfloat* q_lat      [[buffer(0)]], // [B, 64, 576]
-    device const bfloat* kv_cache   [[buffer(1)]], // [n_slots, max_ctx, 576]
+    device const uint64_t* kv_ptrs  [[buffer(1)]], // [MAX_SLOTS] per-slot kv_cache ptrs
     device const int32_t* sel_idx   [[buffer(2)]], // [B, 2048]
     device const uint32_t* pos_ids  [[buffer(3)]], // [B]
     device const uint32_t* slot_ids [[buffer(4)]], // [B]
@@ -1454,7 +1455,7 @@ kernel void mla_latent_sdpa_direct(
     float4 q2 = float4(as_type<bfloat4>(qu1.x)), q3 = float4(as_type<bfloat4>(qu1.y));
     float2 qpe = float2(*(device const bfloat2*)(qp + 512u + lane * 2u));
 
-    device const bfloat* kv_base = kv_cache + (uint64_t)slot * p.kv_stride;
+    device const bfloat* kv_base = (device const bfloat*)kv_ptrs[slot];
     device const int32_t* s_row = use_sparse ? (sel_idx + (uint64_t)b * p.topk) : nullptr;
 
     float m = -INFINITY, l = 0.0f;
@@ -1575,7 +1576,7 @@ kernel void mla_latent_sdpa_nax_pf(
 // Actual high-occupancy NAX Flash MLA Prefill: Grid = (4, B), TG = (128) (16 heads/TG, 32 keys/step, 7.2 KB TG mem!)
 kernel void mla_sdpa_nax_pf16(
     device bfloat* q_lat            [[buffer(0)]], // [B, 64, 576]
-    device const bfloat* kv_cache   [[buffer(1)]], // [n_slots, max_ctx, 576]
+    device const uint64_t* kv_ptrs  [[buffer(1)]], // [MAX_SLOTS] per-slot kv_cache ptrs
     device const int32_t* sel_idx   [[buffer(2)]], // [B, 2048]
     device const uint32_t* pos_ids  [[buffer(3)]], // [B]
     device const uint32_t* slot_ids [[buffer(4)]], // [B]
@@ -1597,7 +1598,7 @@ kernel void mla_sdpa_nax_pf16(
     uint total_kv = use_sparse ? p.topk : vis;
 
     device bfloat* q_blk = q_lat + ((uint64_t)b * 64u + h_blk * 16u) * 576u;
-    device const bfloat* kv_base = kv_cache + (uint64_t)slot * p.kv_stride;
+    device const bfloat* kv_base = (device const bfloat*)kv_ptrs[slot];
     device const int32_t* s_row = use_sparse ? (sel_idx + (uint64_t)b * p.topk) : nullptr;
 
     threadgroup bfloat smK[32 * 64];  // 4 KB
@@ -3826,7 +3827,7 @@ kernel void moe_dn_b1_mlx4(
 // Only 2 barriers per 128-key tile, ZERO smK TG staging!
 kernel void mla_sdpa_mpp_pf(
     device const bfloat* q_lat      [[buffer(0)]], // [B, 64, 576]
-    device const bfloat* kv_cache   [[buffer(1)]], // [n_slots, max_ctx, 576]
+    device const uint64_t* kv_ptrs  [[buffer(1)]], // [MAX_SLOTS] per-slot kv_cache ptrs
     device const int32_t* sel_idx   [[buffer(2)]], // [B, 2048]
     device const uint32_t* pos_ids  [[buffer(3)]], // [B]
     device const uint32_t* slot_ids [[buffer(4)]], // [B]
@@ -3853,7 +3854,7 @@ kernel void mla_sdpa_mpp_pf(
     const int count = (int)(use_sparse ? p.topk : vis);
     const int tiles = (count + GM_BK - 1) / GM_BK;
 
-    device const bfloat* keys = kv_cache + (uint64_t)slot * p.kv_stride;
+    device const bfloat* keys = (device const bfloat*)kv_ptrs[slot];
     device const int32_t* list = use_sparse ? (sel_idx + (uint64_t)row * p.topk) : nullptr;
 
     const float scale_log2 = p.scale * 1.44269504088896341f;
@@ -4344,3 +4345,4 @@ kernel void extract_cand_f32(
 }
 
 #include "kernels_r4.metal"
+#include "kernels_r6.metal"

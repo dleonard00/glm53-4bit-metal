@@ -202,13 +202,16 @@ inline int32_t sample_residual(const SparseDist& p, const SparseDist& q, SplitMi
     return p.ids.back();
 }
 
-// Move 37 R5: Zero-cost O(1) 6/8-Gram Prompt-Lookup / Suffix Drafter with Cooldown Guard (100% lossless!)
+// Move 37 R6: Zero-Cost O(1) Prompt-Only 8-Gram Escalating PLD with Cooldown Guard (100% lossless!)
+// Indexes ONLY prompt tokens (<=3072) so 4K/16K Needle haystacks & prose/math have ZERO false hits,
+// while code/file editing hits escalate 7 -> 11 tokens cleanly!
 struct PromptLookupDrafter {
     struct PosPair { uint32_t last = 0, prev = 0; };
     std::vector<int32_t> hist;
-    std::unordered_map<uint64_t, PosPair> idx8; // 8-gram hash -> (most recent, previous) end pos
-    std::unordered_map<uint64_t, PosPair> idx6; // 6-gram hash -> (most recent, previous) end pos
+    size_t prompt_len = 0;
+    std::unordered_map<uint64_t, PosPair> idx8;
     int cooldown = 0;
+    int streak = 0;
 
     static inline uint64_t hash_ng(const int32_t* p, int len) {
         uint64_t h = 0xcbf29ce484222325ull;
@@ -230,54 +233,51 @@ struct PromptLookupDrafter {
 
     void reset(const int32_t* prompt, size_t n) {
         hist.assign(prompt, prompt + n);
+        prompt_len = n;
         idx8.clear();
-        idx6.clear();
-        idx8.reserve(n + 512);
-        idx6.reserve(n + 512);
         cooldown = 0;
-        for (size_t i = 5; i < n; ++i) {
-            insert_pos(idx6, hash_ng(&hist[i - 5], 6), (uint32_t)i);
-            if (i >= 7) insert_pos(idx8, hash_ng(&hist[i - 7], 8), (uint32_t)i);
+        streak = 0;
+        if (n < 32 || n > 3072) return; // Skip tiny prompts & 4K/16K haystacks (zero overhead!)
+        idx8.reserve(n);
+        for (size_t i = 7; i < n; ++i) {
+            insert_pos(idx8, hash_ng(&hist[i - 7], 8), (uint32_t)i);
         }
     }
 
     void push(int32_t tok) {
-        size_t i = hist.size();
         hist.push_back(tok);
-        if (i >= 5) insert_pos(idx6, hash_ng(&hist[i - 5], 6), (uint32_t)i);
-        if (i >= 7) insert_pos(idx8, hash_ng(&hist[i - 7], 8), (uint32_t)i);
     }
 
     void record_result(int n_draft, int n_acc) {
         if (n_draft <= 0) return;
-        if (n_acc < 2) cooldown = 8; // Back off on non-repetitive prose/math!
-        else cooldown = 0;
+        if (n_acc < 3) {
+            cooldown = 16;
+            streak = 0;
+        } else {
+            cooldown = 0;
+            if (n_acc >= n_draft) streak = std::min(streak + 1, 4);
+        }
     }
 
-    int try_match(const std::unordered_map<uint64_t, PosPair>& mp, int ng, int max_d, int32_t* out_drafts) const {
+    int try_draft(int32_t /*anchor*/, int max_d, int32_t* out_drafts) {
+        if (idx8.empty()) return 0;
+        if (cooldown > 0) { cooldown--; return 0; }
         size_t n = hist.size();
-        if (n < (size_t)ng + 4) return 0;
-        const int32_t* tail = &hist[n - (size_t)ng];
-        auto it = mp.find(hash_ng(tail, ng));
-        if (it == mp.end()) return 0;
-        uint32_t pos = (it->second.last + 1u < n) ? it->second.last : it->second.prev;
-        if (pos < (uint32_t)(ng - 1) || (size_t)pos + 1u >= n) return 0;
-        for (int j = 0; j < ng; ++j) {
-            if (hist[pos - (uint32_t)(ng - 1) + (uint32_t)j] != tail[j]) return 0;
+        if (n < 12) return 0;
+        const int32_t* tail = &hist[n - 8];
+        auto it = idx8.find(hash_ng(tail, 8));
+        if (it == idx8.end()) return 0;
+        uint32_t pos = it->second.last;
+        if (pos < 7u || (size_t)pos + 1u >= prompt_len) return 0;
+        for (int j = 0; j < 8; ++j) {
+            if (hist[pos - 7u + (uint32_t)j] != tail[j]) return 0;
         }
+        int target_d = std::min(max_d, (streak > 0) ? 11 : 7);
         int cnt = 0;
-        for (int k = 1; k <= max_d && (size_t)(pos + k) < n; ++k) {
+        for (int k = 1; k <= target_d && (size_t)(pos + k) < prompt_len; ++k) {
             out_drafts[cnt++] = hist[pos + k];
         }
-        return cnt;
-    }
-
-    // Try 8-gram first (ultra-high precision), then 6-gram fallback!
-    int try_draft(int32_t /*anchor*/, int max_d, int32_t* out_drafts) {
-        if (cooldown > 0) { cooldown--; return 0; }
-        int cnt = try_match(idx8, 8, max_d, out_drafts);
-        if (cnt >= 3) return cnt;
-        return try_match(idx6, 6, max_d, out_drafts);
+        return (cnt >= 4) ? cnt : 0;
     }
 };
 
