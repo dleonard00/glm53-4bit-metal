@@ -105,8 +105,10 @@ do_start() {
     if [[ ! -x "$DIR/build/glm53-http" ]]; then
         (cd "$DIR" && make binaries -j4)
     fi
+    # Move 37 R5: Escape SSH Background launchd AGX DVFS throttling!
+    /usr/bin/caffeinate -u -t 2 >/dev/null 2>&1 </dev/null &
     if [[ "${GLM53_USE_PYTHON_SERVER:-0}" == "1" ]]; then
-        nohup "$DIR/.venv/bin/python" "$DIR/server.py" \
+        nohup /usr/sbin/taskpolicy -a -t 0 -l 0 "$DIR/.venv/bin/python" "$DIR/server.py" \
             --model "$MODEL_DIR" \
             --model-name "$MODEL_NAME" \
             --host "$HOST" \
@@ -115,7 +117,7 @@ do_start() {
             --slots "$SLOTS" \
             > "$LOG_FILE" 2>&1 &
     else
-        nohup "$DIR/build/glm53-http" \
+        nohup /usr/sbin/taskpolicy -a -t 0 -l 0 "$DIR/build/glm53-http" \
             --repo-dir "$DIR" \
             --model "$MODEL_DIR" \
             --model-name "$MODEL_NAME" \
@@ -125,8 +127,10 @@ do_start() {
             --slots "$SLOTS" \
             > "$LOG_FILE" 2>&1 &
     fi
-    echo $! > "$PID_FILE"
-    echo "Starting glm53-4bit-metal (PID $!, port $PORT, model=$MODEL_DIR)..."
+    srv_pid=$!
+    echo "$srv_pid" > "$PID_FILE"
+    nohup /usr/bin/caffeinate -dims -w "$srv_pid" >/dev/null 2>&1 </dev/null &
+    echo "Starting glm53-4bit-metal (PID $srv_pid, port $PORT, model=$MODEL_DIR)..."
     for _ in $(seq 1 180); do
         if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
             echo "ERROR: server exited early. Log:"

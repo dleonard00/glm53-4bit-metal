@@ -231,6 +231,25 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (mode == "r5prof") {
+        printf("\n=== MOVE 37 R5 BASELINE PROFILE (DECODE B=1..16 + 4K NONABS + 16K 2x8252) ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+        eng.prefill(0, p4k.data(), 4096, sp);
+        printf("--- Decode Layer 6 (pos=128) ---\n");
+        for (uint32_t B : {1u, 2u, 3u, 4u, 5u, 8u, 12u, 16u}) eng.profile_layer(6, B, 128);
+        printf("--- Decode Layer 6 (pos=4096, sparse top-2048) ---\n");
+        for (uint32_t B : {1u, 4u, 8u, 12u, 16u}) eng.profile_layer(6, B, 4096);
+        printf("--- Prefill 4K (B=4096 pos=0) Absorbed vs Non-Absorbed ---\n");
+        eng.profile_layer(6, 4096, 0);
+        eng.profile_r5_nonabs(6, 4096, 0);
+        printf("--- Prefill 16K (2x8252: pos=0 and pos=8252) ---\n");
+        eng.profile_layer(6, 8252, 0);
+        eng.profile_layer(6, 8252, 8252);
+        return 0;
+    }
+
     if (mode == "r4ab3") {
         printf("\n=== WAVE 1.5B: NON-ABSORBED MASKED FLASHMLA (4K) + CHUNK 8192 (16K) + PARITY ===\n");
         SampleParams sp; sp.temperature = 0.0f;

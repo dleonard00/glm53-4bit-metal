@@ -23,6 +23,34 @@ def main():
         try:
             body = json.loads(line)
             endpoint = body.get("_endpoint", "openai")
+            if endpoint == "completions":
+                prompt = body.get("prompt", "")
+                if isinstance(prompt, list):
+                    if prompt and isinstance(prompt[0], int):
+                        ids = [int(x) for x in prompt]
+                    else:
+                        ids = tok.encode(str(prompt[0]) if prompt else "", add_special_tokens=False)
+                else:
+                    ids = tok.encode(str(prompt), add_special_tokens=False)
+                if not ids:
+                    ids = [tok.eos_token_id or 154820]
+                stop = body.get("stop") or []
+                if isinstance(stop, str):
+                    stop = [stop]
+                out = {
+                    "ids": ids,
+                    "in_thinking": False,
+                    "stream": bool(body.get("stream", False)),
+                    "max_tokens": int(body.get("max_tokens") or 16),
+                    "temperature": float(body.get("temperature", 0.0) or 0.0),
+                    "top_p": float(body.get("top_p", 1.0) or 1.0),
+                    "top_k": int(body.get("top_k", 0) or 0),
+                    "seed": body.get("seed"),
+                    "stop": stop,
+                }
+                sys.stdout.write(json.dumps(out) + "\n")
+                sys.stdout.flush()
+                continue
             messages = list(body.get("messages", []))
             if endpoint == "anthropic":
                 sys_prompt = body.get("system")

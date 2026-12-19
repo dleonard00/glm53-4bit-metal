@@ -202,52 +202,82 @@ inline int32_t sample_residual(const SparseDist& p, const SparseDist& q, SplitMi
     return p.ids.back();
 }
 
-// Zero-cost O(1) Prompt-Lookup / Suffix N-gram Drafter (PLD, 100% lossless!)
+// Move 37 R5: Zero-cost O(1) 6/8-Gram Prompt-Lookup / Suffix Drafter with Cooldown Guard (100% lossless!)
 struct PromptLookupDrafter {
+    struct PosPair { uint32_t last = 0, prev = 0; };
     std::vector<int32_t> hist;
-    std::unordered_map<uint64_t, uint32_t> idx4; // 4-gram hash -> most recent end position in hist
+    std::unordered_map<uint64_t, PosPair> idx8; // 8-gram hash -> (most recent, previous) end pos
+    std::unordered_map<uint64_t, PosPair> idx6; // 6-gram hash -> (most recent, previous) end pos
+    int cooldown = 0;
 
-    static inline uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
-        uint64_t h = (uint64_t)(uint32_t)a * 0x9e3779b97f4a7c15ull;
-        h ^= (uint64_t)(uint32_t)b * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
-        h ^= (uint64_t)(uint32_t)c * 0x94d049bb133111ebull + (h << 6) + (h >> 2);
-        h ^= (uint64_t)(uint32_t)d * 0x517cc1b727220a95ull + (h << 6) + (h >> 2);
+    static inline uint64_t hash_ng(const int32_t* p, int len) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (int i = 0; i < len; ++i) {
+            h ^= (uint64_t)(uint32_t)p[i] * 0x9e3779b97f4a7c15ull;
+            h *= 0x100000001b3ull;
+            h ^= h >> 27;
+        }
         return h;
+    }
+
+    static inline void insert_pos(std::unordered_map<uint64_t, PosPair>& mp, uint64_t h, uint32_t pos) {
+        auto& pp = mp[h];
+        if (pp.last != pos) {
+            pp.prev = pp.last;
+            pp.last = pos;
+        }
     }
 
     void reset(const int32_t* prompt, size_t n) {
         hist.assign(prompt, prompt + n);
-        idx4.clear();
-        idx4.reserve(n + 512);
-        for (size_t i = 3; i < n; ++i) {
-            idx4[hash4(hist[i-3], hist[i-2], hist[i-1], hist[i])] = (uint32_t)i;
+        idx8.clear();
+        idx6.clear();
+        idx8.reserve(n + 512);
+        idx6.reserve(n + 512);
+        cooldown = 0;
+        for (size_t i = 5; i < n; ++i) {
+            insert_pos(idx6, hash_ng(&hist[i - 5], 6), (uint32_t)i);
+            if (i >= 7) insert_pos(idx8, hash_ng(&hist[i - 7], 8), (uint32_t)i);
         }
     }
 
     void push(int32_t tok) {
         size_t i = hist.size();
         hist.push_back(tok);
-        if (i >= 3) {
-            idx4[hash4(hist[i-3], hist[i-2], hist[i-1], hist[i])] = (uint32_t)i;
-        }
+        if (i >= 5) insert_pos(idx6, hash_ng(&hist[i - 5], 6), (uint32_t)i);
+        if (i >= 7) insert_pos(idx8, hash_ng(&hist[i - 7], 8), (uint32_t)i);
     }
 
-    // Try to draft up to max_d tokens from an exact 4-gram match ending at anchor (hist.back() == anchor)
-    int try_draft(int32_t anchor, int max_d, int32_t* out_drafts) const {
+    void record_result(int n_draft, int n_acc) {
+        if (n_draft <= 0) return;
+        if (n_acc < 2) cooldown = 8; // Back off on non-repetitive prose/math!
+        else cooldown = 0;
+    }
+
+    int try_match(const std::unordered_map<uint64_t, PosPair>& mp, int ng, int max_d, int32_t* out_drafts) const {
         size_t n = hist.size();
-        if (n < 8) return 0;
-        // Search previous occurrences of [hist[n-3], hist[n-2], hist[n-1], anchor]
-        int32_t a = hist[n-3], b = hist[n-2], c = hist[n-1], d = anchor;
-        auto it = idx4.find(hash4(a, b, c, d));
-        if (it == idx4.end()) return 0;
-        uint32_t pos = it->second;
-        if (pos < 3 || pos + 1 >= n) return 0;
-        if (hist[pos-3] != a || hist[pos-2] != b || hist[pos-1] != c || hist[pos] != d) return 0;
+        if (n < (size_t)ng + 4) return 0;
+        const int32_t* tail = &hist[n - (size_t)ng];
+        auto it = mp.find(hash_ng(tail, ng));
+        if (it == mp.end()) return 0;
+        uint32_t pos = (it->second.last + 1u < n) ? it->second.last : it->second.prev;
+        if (pos < (uint32_t)(ng - 1) || (size_t)pos + 1u >= n) return 0;
+        for (int j = 0; j < ng; ++j) {
+            if (hist[pos - (uint32_t)(ng - 1) + (uint32_t)j] != tail[j]) return 0;
+        }
         int cnt = 0;
         for (int k = 1; k <= max_d && (size_t)(pos + k) < n; ++k) {
             out_drafts[cnt++] = hist[pos + k];
         }
         return cnt;
+    }
+
+    // Try 8-gram first (ultra-high precision), then 6-gram fallback!
+    int try_draft(int32_t /*anchor*/, int max_d, int32_t* out_drafts) {
+        if (cooldown > 0) { cooldown--; return 0; }
+        int cnt = try_match(idx8, 8, max_d, out_drafts);
+        if (cnt >= 3) return cnt;
+        return try_match(idx6, 6, max_d, out_drafts);
     }
 };
 

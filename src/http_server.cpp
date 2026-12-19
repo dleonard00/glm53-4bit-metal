@@ -158,10 +158,14 @@ public:
     }
 
     ParsedPrompt parse_and_tokenize(const std::string& raw_body, bool is_anthropic) {
+        return parse_and_tokenize_ep(raw_body, is_anthropic ? "anthropic" : "openai");
+    }
+
+    ParsedPrompt parse_and_tokenize_ep(const std::string& raw_body, const char* ep_name) {
         ParsedPrompt res;
         // Inject "_endpoint" cleanly into the JSON object before sending 1 line to helper
         std::string line;
-        line.reserve(raw_body.size() + 32);
+        line.reserve(raw_body.size() + 40);
         bool injected = false;
         for (char c : raw_body) {
             if (c == '\n' || c == '\r') {
@@ -169,7 +173,9 @@ public:
             } else {
                 line.push_back(c);
                 if (!injected && c == '{') {
-                    line.append(is_anthropic ? "\"_endpoint\":\"anthropic\"," : "\"_endpoint\":\"openai\",");
+                    line.append("\"_endpoint\":\"");
+                    line.append(ep_name);
+                    line.append("\",");
                     injected = true;
                 }
             }
@@ -308,6 +314,23 @@ public:
     std::condition_variable pend_cv;
     std::deque<std::shared_ptr<GenRequest>> pending;
     std::atomic<bool> stop_flag{false};
+    std::atomic<uint32_t> inflight_tok{0};
+
+    struct TokGuard {
+        NativeEngineWorker* w;
+        bool active = true;
+        explicit TokGuard(NativeEngineWorker* wk) : w(wk) { w->inflight_tok.fetch_add(1, std::memory_order_acq_rel); }
+        void done() {
+            if (active) {
+                active = false;
+                if (w->inflight_tok.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+                    std::lock_guard<std::mutex> lk(w->pend_mu);
+                    w->pend_cv.notify_one();
+                }
+            }
+        }
+        ~TokGuard() { done(); }
+    };
 
     std::map<uint32_t, ActiveSlot> active;
     std::vector<uint32_t> free_slots;
@@ -395,9 +418,36 @@ public:
         return false;
     }
 
+    void finish_admitted_slot(uint32_t sid, const std::shared_ptr<GenRequest>& req,
+                              uint32_t plen, uint32_t cached, int32_t first_tok) {
+        ActiveSlot sl;
+        sl.slot_id = sid;
+        sl.req = req;
+        sl.prompt_tokens = plen;
+        sl.cached_tokens = cached;
+        sl.gen_tokens = 0;
+        if (first_tok < 0) {
+            StreamEvent done;
+            done.type = StreamEvent::DONE;
+            done.prompt_tokens = plen;
+            done.cached_tokens = cached;
+            req->push_event(done);
+            free_slots.push_back(sid);
+            return;
+        }
+        bool done_now = handle_tokens(sl, &first_tok, 1);
+        eng->commit_pending_prefix_save(sid);
+        sync_stats();
+        if (done_now) {
+            free_slots.push_back(sid);
+        } else {
+            active[sid] = std::move(sl);
+        }
+    }
+
     void admit_pending() {
         while (!free_slots.empty()) {
-            std::shared_ptr<GenRequest> req;
+            std::vector<std::shared_ptr<GenRequest>> drained;
             {
                 std::unique_lock<std::mutex> lk(pend_mu);
                 if (active.empty()) {
@@ -407,40 +457,76 @@ public:
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                req = pending.front();
-                pending.pop_front();
+                // Zero-penalty c1 / full-burst c4 coalescing:
+                // Only wait (up to 4 ms) if OTHER HTTP threads are actively tokenizing right now!
+                if (inflight_tok.load(std::memory_order_acquire) > 0u && pending.size() < free_slots.size()) {
+                    pend_cv.wait_for(lk, std::chrono::milliseconds(4), [&]() {
+                        return (inflight_tok.load(std::memory_order_acquire) == 0u) ||
+                               (pending.size() >= free_slots.size()) || stop_flag.load();
+                    });
+                }
+                size_t take = std::min(pending.size(), free_slots.size());
+                drained.reserve(take);
+                for (size_t i = 0; i < take; ++i) {
+                    auto r = pending.front();
+                    pending.pop_front();
+                    if (!r->cancelled.load(std::memory_order_relaxed)) drained.push_back(std::move(r));
+                }
             }
-            if (req->cancelled.load(std::memory_order_relaxed)) continue;
-            uint32_t sid = free_slots.front();
-            free_slots.erase(free_slots.begin());
+            if (drained.empty()) continue;
 
-            uint32_t cached = 0;
-            uint32_t plen = (uint32_t)req->prompt_ids.size();
-            int32_t first_tok = eng->prefill(sid, req->prompt_ids.data(), plen, req->sp, &cached);
-            ActiveSlot sl;
-            sl.slot_id = sid;
-            sl.req = req;
-            sl.prompt_tokens = plen;
-            sl.cached_tokens = cached;
-            sl.gen_tokens = 0;
-
-            if (first_tok < 0) {
-                StreamEvent done;
-                done.type = StreamEvent::DONE;
-                done.prompt_tokens = plen;
-                done.cached_tokens = cached;
-                req->push_event(done);
-                free_slots.push_back(sid);
-                continue;
-            }
-            // Emit first token to SSE stream BEFORE committing deferred prefix save!
-            bool done_now = handle_tokens(sl, &first_tok, 1);
-            eng->commit_pending_prefix_save(sid);
-            sync_stats();
-            if (done_now) {
-                free_slots.push_back(sid);
+            // Partition into multi-slot batched cold short prompts vs solo prefill (prefix hit / long / single)
+            std::vector<std::shared_ptr<GenRequest>> batch_reqs;
+            std::vector<std::shared_ptr<GenRequest>> solo_reqs;
+            uint32_t batch_rows = 0u;
+            if (drained.size() >= 2u) {
+                for (auto& r : drained) {
+                    uint32_t plen = (uint32_t)r->prompt_ids.size();
+                    if (plen >= 1u && plen <= 512u && batch_rows + plen <= 2048u &&
+                        !eng->has_prefix_hit(r->prompt_ids.data(), plen)) {
+                        batch_rows += plen;
+                        batch_reqs.push_back(std::move(r));
+                    } else {
+                        solo_reqs.push_back(std::move(r));
+                    }
+                }
+                if (batch_reqs.size() == 1u) {
+                    solo_reqs.insert(solo_reqs.begin(), std::move(batch_reqs[0]));
+                    batch_reqs.clear();
+                }
             } else {
-                active[sid] = std::move(sl);
+                solo_reqs = std::move(drained);
+            }
+
+            if (batch_reqs.size() >= 2u) {
+                uint32_t n = (uint32_t)batch_reqs.size();
+                uint32_t sids[16];
+                const int32_t* tptrs[16];
+                uint32_t lens[16];
+                SampleParams sps[16];
+                int32_t ftoks[16];
+                for (uint32_t k = 0; k < n; ++k) {
+                    sids[k] = free_slots.front();
+                    free_slots.erase(free_slots.begin());
+                    tptrs[k] = batch_reqs[k]->prompt_ids.data();
+                    lens[k] = (uint32_t)batch_reqs[k]->prompt_ids.size();
+                    sps[k] = batch_reqs[k]->sp;
+                    ftoks[k] = -1;
+                }
+                bool ok = eng->prefill_batch_cold(sids, tptrs, lens, sps, n, ftoks);
+                for (uint32_t k = 0; k < n; ++k) {
+                    finish_admitted_slot(sids[k], batch_reqs[k], lens[k], 0u, ok ? ftoks[k] : -1);
+                }
+            }
+
+            for (auto& req : solo_reqs) {
+                if (req->cancelled.load(std::memory_order_relaxed)) continue;
+                uint32_t sid = free_slots.front();
+                free_slots.erase(free_slots.begin());
+                uint32_t cached = 0;
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                int32_t first_tok = eng->prefill(sid, req->prompt_ids.data(), plen, req->sp, &cached);
+                finish_admitted_slot(sid, req, plen, cached, first_tok);
             }
         }
     }
@@ -720,6 +806,7 @@ static std::string make_models_json(ServerCtx* sc) {
 }
 
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
+    NativeEngineWorker::TokGuard tguard(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, false);
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -735,6 +822,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tguard.done();
 
     std::string req_id = gen_hex_id("chatcmpl-", 12);
     long long created = (long long)time(nullptr);
@@ -913,6 +1001,7 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
 }
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
+    NativeEngineWorker::TokGuard tguard(sc->worker);
     ParsedPrompt pp = sc->tok_client->parse_and_tokenize(req.body, true);
     if (!pp.ok) {
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
@@ -928,6 +1017,7 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tguard.done();
 
     std::string msg_id = gen_hex_id("msg_", 16);
     std::string esc_model = json_escape(sc->model_name);
@@ -1095,6 +1185,129 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
+
+static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
+    NativeEngineWorker::TokGuard tguard(sc->worker);
+    ParsedPrompt pp = sc->tok_client->parse_and_tokenize_ep(req.body, "completions");
+    if (!pp.ok) {
+        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+    }
+
+    auto greq = std::make_shared<GenRequest>();
+    greq->prompt_ids = std::move(pp.ids);
+    greq->max_tokens = pp.max_tokens;
+    greq->sp.temperature = pp.temperature;
+    greq->sp.top_p = pp.top_p;
+    greq->sp.top_k = pp.top_k;
+    greq->sp.seed = pp.seed;
+    greq->in_thinking = false;
+    greq->stop_strings = std::move(pp.stop_strings);
+    sc->worker->submit(greq);
+    tguard.done();
+
+    std::string req_id = gen_hex_id("cmpl-", 12);
+    long long created = (long long)time(nullptr);
+    std::string esc_model = json_escape(sc->model_name);
+
+    StreamDetok detok;
+    std::string tail;
+    uint32_t pt = 0, ct = 0, gt = 0;
+    const char* finish_reason = "length";
+
+    if (pp.stream) {
+        if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
+        StreamEvent ev;
+        while (greq->pop_event(ev)) {
+            pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
+            if (ev.type == StreamEvent::TOKENS) {
+                std::string delta;
+                bool hit_stop = false;
+                for (int i = 0; i < ev.n_toks; ++i) {
+                    std::string s = detok.push_bytes(sc->detok->bytes_of(ev.toks[i]));
+                    if (!s.empty()) delta.append(s);
+                }
+                if (!delta.empty() && !greq->stop_strings.empty()) {
+                    tail.append(delta);
+                    size_t cut = std::string::npos;
+                    for (const auto& st : greq->stop_strings) {
+                        size_t pos = tail.find(st);
+                        if (pos != std::string::npos && pos < cut) cut = pos;
+                    }
+                    if (cut != std::string::npos) {
+                        size_t keep = (cut > tail.size() - delta.size()) ? (cut - (tail.size() - delta.size())) : 0;
+                        delta.resize(keep);
+                        hit_stop = true;
+                        finish_reason = "stop";
+                        greq->cancelled.store(true);
+                    } else if (tail.size() > 64) {
+                        tail.erase(0, tail.size() - 64);
+                    }
+                }
+                if (!delta.empty()) {
+                    std::string chunk = "data: {\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+                        std::to_string(created) + ",\"model\":\"" + esc_model +
+                        "\",\"choices\":[{\"text\":\"" + json_escape(delta) + "\",\"index\":0,\"finish_reason\":null}]}\n\n";
+                    if (!send_chunk(fd, chunk)) { greq->cancelled.store(true); return false; }
+                }
+                if (hit_stop) break;
+            } else {
+                finish_reason = ev.finish_length ? "length" : "stop";
+                break;
+            }
+        }
+        std::string fin = "data: {\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+            std::to_string(created) + ",\"model\":\"" + esc_model +
+            "\",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"" + finish_reason +
+            "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(pt) +
+            ",\"completion_tokens\":" + std::to_string(gt) +
+            ",\"total_tokens\":" + std::to_string(pt + gt) +
+            ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(ct) + "}}}\n\n" +
+            "data: [DONE]\n\n";
+        if (!send_chunk(fd, fin)) return false;
+        return send_chunk_end(fd);
+    }
+
+    // Non-streaming /v1/completions
+    std::string text_acc;
+    StreamEvent ev;
+    while (greq->pop_event(ev)) {
+        pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
+        if (ev.type == StreamEvent::TOKENS) {
+            bool hit_stop = false;
+            for (int i = 0; i < ev.n_toks; ++i) {
+                std::string s = detok.push_bytes(sc->detok->bytes_of(ev.toks[i]));
+                if (!s.empty()) text_acc.append(s);
+            }
+            if (!greq->stop_strings.empty()) {
+                for (const auto& st : greq->stop_strings) {
+                    size_t pos = text_acc.find(st);
+                    if (pos != std::string::npos) {
+                        text_acc.resize(pos);
+                        finish_reason = "stop";
+                        hit_stop = true;
+                        greq->cancelled.store(true);
+                        break;
+                    }
+                }
+            }
+            if (hit_stop) break;
+        } else {
+            text_acc.append(detok.flush());
+            finish_reason = ev.finish_length ? "length" : "stop";
+            break;
+        }
+    }
+    std::string body = "{\"id\":\"" + req_id + "\",\"object\":\"text_completion\",\"created\":" +
+        std::to_string(created) + ",\"model\":\"" + esc_model +
+        "\",\"choices\":[{\"text\":\"" + json_escape(text_acc) +
+        "\",\"index\":0,\"finish_reason\":\"" + finish_reason +
+        "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(pt) +
+        ",\"completion_tokens\":" + std::to_string(gt) +
+        ",\"total_tokens\":" + std::to_string(pt + gt) +
+        ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(ct) + "}}}";
+    return send_http_json(fd, 200, "OK", body, req.keep_alive);
+}
+
 static void handle_client(int fd, ServerCtx* sc) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1110,6 +1323,8 @@ static void handle_client(int fd, ServerCtx* sc) {
             ok = send_http_json(fd, 200, "OK", make_models_json(sc), req.keep_alive);
         } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
             ok = handle_openai_chat(fd, sc, req);
+        } else if (req.method == "POST" && req.path == "/v1/completions") {
+            ok = handle_openai_completions(fd, sc, req);
         } else if (req.method == "POST" && req.path == "/v1/messages") {
             ok = handle_anthropic_messages(fd, sc, req);
         } else {

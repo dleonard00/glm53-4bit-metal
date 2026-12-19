@@ -69,6 +69,7 @@ struct MMContext {
     size_t const_offset;
     bool residency_dirty;
     uint64_t wait_ema_ns;
+    id<NSObject> latency_activity;
 };
 
 extern "C" {
@@ -215,6 +216,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
         ctx->wait_ema_ns = 0;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"glm53-4bit-metal realtime Metal4 inference"];
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -280,6 +284,10 @@ void mm_destroy(MMContext* ctx) {
         ctx->listener = nil;
         ctx->event = nil;
         ctx->library = nil;
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         ctx->device = nil;
         delete ctx;
     }
