@@ -5,7 +5,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 PORT="${PORT:-${GLM53_PORT:-8119}}"
 HOST="${HOST:-${GLM53_HOST:-0.0.0.0}}"
 MAX_CTX="${MAX_CTX:-${GLM53_MAX_CTX:-32768}}"
-SLOTS="${SLOTS:-${GLM53_SLOTS:-16}}"
+SLOTS="${SLOTS:-${GLM53_SLOTS:-32}}"
 if [[ -z "${MODEL_DIR:-}" && -z "${GLM53_MODEL:-}" ]]; then
     for cand in \
         "/Users/Shared/ai/models/zhipu/GLM-5.3-4bit-MTP" \

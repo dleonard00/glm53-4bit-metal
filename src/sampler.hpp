@@ -210,6 +210,7 @@ struct PromptLookupDrafter {
     std::vector<int32_t> hist;
     size_t prompt_len = 0;
     std::unordered_map<uint64_t, PosPair> idx8;
+    std::unordered_map<uint64_t, PosPair> idx10;
     int cooldown = 0;
     int streak = 0;
 
@@ -235,12 +236,17 @@ struct PromptLookupDrafter {
         hist.assign(prompt, prompt + n);
         prompt_len = n;
         idx8.clear();
+        idx10.clear();
         cooldown = 0;
         streak = 0;
         if (n < 32 || n > 3072) return; // Skip tiny prompts & 4K/16K haystacks (zero overhead!)
         idx8.reserve(n);
+        idx10.reserve(n);
         for (size_t i = 7; i < n; ++i) {
             insert_pos(idx8, hash_ng(&hist[i - 7], 8), (uint32_t)i);
+        }
+        for (size_t i = 9; i < n; ++i) {
+            insert_pos(idx10, hash_ng(&hist[i - 9], 10), (uint32_t)i);
         }
     }
 
@@ -251,19 +257,52 @@ struct PromptLookupDrafter {
     void record_result(int n_draft, int n_acc) {
         if (n_draft <= 0) return;
         if (n_acc < 3) {
-            cooldown = 16;
+            cooldown = 4;
             streak = 0;
         } else {
             cooldown = 0;
-            if (n_acc >= n_draft) streak = std::min(streak + 1, 4);
+            if (n_acc >= n_draft) streak = std::min(streak + 1, 3);
         }
     }
 
     int try_draft(int32_t /*anchor*/, int max_d, int32_t* out_drafts) {
         if (idx8.empty()) return 0;
-        if (cooldown > 0) { cooldown--; return 0; }
         size_t n = hist.size();
         if (n < 12) return 0;
+
+        static constexpr int k_sched[4] = {7, 15, 31, 63};
+        auto emit_from = [&](uint32_t pos) -> int {
+            int target_d = std::min(max_d, k_sched[std::clamp(streak, 0, 3)]);
+            int cnt = 0;
+            for (int k = 1; k <= target_d && (size_t)(pos + k) < prompt_len; ++k) {
+                out_drafts[cnt++] = hist[pos + k];
+            }
+            return (cnt >= 4) ? cnt : 0;
+        };
+
+        // 1. Edit-Boundary >=10-gram match bypasses cooldown IMMEDIATELY!
+        if (!idx10.empty()) {
+            const int32_t* t10 = &hist[n - 10];
+            auto it10 = idx10.find(hash_ng(t10, 10));
+            if (it10 != idx10.end()) {
+                uint32_t pos = it10->second.last;
+                if (pos >= 9u && (size_t)pos + 1u < prompt_len) {
+                    bool ok = true;
+                    for (int j = 0; j < 10; ++j) {
+                        if (hist[pos - 9u + (uint32_t)j] != t10[j]) { ok = false; break; }
+                    }
+                    if (ok) {
+                        cooldown = 0;
+                        int c = emit_from(pos);
+                        if (c >= 4) return c;
+                    }
+                }
+            }
+        }
+
+        if (cooldown > 0) { cooldown--; return 0; }
+
+        // 2. Standard 8-gram prompt lookup
         const int32_t* tail = &hist[n - 8];
         auto it = idx8.find(hash_ng(tail, 8));
         if (it == idx8.end()) return 0;
@@ -272,12 +311,7 @@ struct PromptLookupDrafter {
         for (int j = 0; j < 8; ++j) {
             if (hist[pos - 7u + (uint32_t)j] != tail[j]) return 0;
         }
-        int target_d = std::min(max_d, (streak > 0) ? 11 : 7);
-        int cnt = 0;
-        for (int k = 1; k <= target_d && (size_t)(pos + k) < prompt_len; ++k) {
-            out_drafts[cnt++] = hist[pos + k];
-        }
-        return (cnt >= 4) ? cnt : 0;
+        return emit_from(pos);
     }
 };
 

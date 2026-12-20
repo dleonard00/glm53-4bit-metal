@@ -72,7 +72,7 @@ public:
             if (max_cmp <= best_len) continue;
             uint32_t m = 0;
             while (m < max_cmp && sl.tokens[m] == tokens[m]) ++m;
-            if (m == sl.n_tok && m > best_len) {
+            if ((m == sl.n_tok || m >= 64u) && m > best_len) {
                 best_len = m;
                 best = (int)i;
             }

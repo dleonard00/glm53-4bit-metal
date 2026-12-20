@@ -217,9 +217,9 @@ kernel void moe_dedup_split_r6(
     uint e = tid;
     uint c = 0u;
     uint tot = p.R * p.topk;
-    uint base = e * 64u;
+    uint base = e * 96u;
     for (uint s = 0u; s < tot; ++s) {
-        if (moe_idx[s] == e && c < 64u) {
+        if (moe_idx[s] == e && c < 96u) {
             u_rows[base + c]   = s / p.topk;
             u_slots[base + c]  = s;
             u_scores[base + c] = moe_wts[s];
@@ -406,7 +406,7 @@ kernel void moe_up_dedup_r6(
     uint rb = (flat - u * tiles_per_u) * 8u + sg * 2u;
     uint exp_id = u_exp[u];
     uint cnt = u_cnt[u];
-    uint e_base = exp_id * 64u;
+    uint e_base = exp_id * 96u;
     uint kw = p.H >> 3, kg = p.H >> 6;
     uint64_t r0 = (uint64_t)exp_id * p.N + rb;
     uint64_t r1 = r0 + 1ull;
@@ -531,7 +531,7 @@ kernel void moe_dn_dedup_r6(
     uint rb = (flat - u * tiles_per_u) * 16u + sg * 4u;
     uint exp_id = u_exp[u];
     uint cnt = u_cnt[u];
-    uint e_base = exp_id * 64u;
+    uint e_base = exp_id * 96u;
     for (uint c0 = 0u; c0 < cnt; c0 += 4u) {
         uint cn = min(4u, cnt - c0);
         switch (cn) {
@@ -585,7 +585,7 @@ kernel void moe_up_nax16_db_r6(
     const int tn = int(sg) * 32;
     const short2 home = r4_frag_home(lane);
 
-    const uint e_base = e * 64u + m0;
+    const uint e_base = e * 96u + m0;
     const int r0 = min(int(home.y), mc - 1);
     const int r1 = min(int(home.y) + 8, mc - 1);
     const uint64_t a_off0 = (uint64_t)u_rows[e_base + (uint)r0] * 6144ull + (uint64_t)home.x;
@@ -701,7 +701,7 @@ kernel void moe_dn_nax16_db_r6(
     const int tn = int(sg) * 32;
     const short2 home = r4_frag_home(lane);
 
-    const uint e_base = e * 64u + m0;
+    const uint e_base = e * 96u + m0;
     const int r0 = min(int(home.y), mc - 1);
     const int r1 = min(int(home.y) + 8, mc - 1);
     const uint sl0 = u_slots[e_base + (uint)r0];

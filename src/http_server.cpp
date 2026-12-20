@@ -12,6 +12,7 @@
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -260,7 +261,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[16] = {};
+    int32_t toks[72] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -432,6 +433,7 @@ public:
             done.prompt_tokens = plen;
             done.cached_tokens = cached;
             req->push_event(done);
+            eng->mark_slot_idle(sid);
             free_slots.push_back(sid);
             return;
         }
@@ -439,6 +441,7 @@ public:
         eng->commit_pending_prefix_save(sid);
         sync_stats();
         if (done_now) {
+            eng->mark_slot_idle(sid);
             free_slots.push_back(sid);
         } else {
             active[sid] = std::move(sl);
@@ -448,15 +451,26 @@ public:
     // Move 37 R6: Capacity-Aware Lowest-ID Slot Picker!
     // Always reuses already-allocated / GPU-first-touched slot 0 (32K) for c1 & long-context (4K/16K/warm),
     // eliminating redundant lazy slot allocations, residency commits (+55ms!), and unnecessary 32K upgrades!
-    uint32_t pick_free_slot(uint32_t need_ctx) {
+    // Move 37 R7: Live-Prefix-Aware + Capacity-Aware Lowest-ID Slot Picker!
+    // Lands warm exact & warm tail-edit prompts directly on the free slot holding their KV (0.0 ms DMA!)
+    uint32_t pick_free_slot(uint32_t need_ctx, const int32_t* p_ids = nullptr, uint32_t plen = 0u) {
         size_t best_idx = 0;
+        uint32_t best_match = 0u;
         bool best_fits = false;
         uint32_t best_id = UINT32_MAX;
         for (size_t i = 0; i < free_slots.size(); ++i) {
             uint32_t id = free_slots[i];
+            uint32_t m = (p_ids && plen >= 65u) ? eng->live_prefix_match_len(id, p_ids, plen) : 0u;
             bool fits = (id < eng->kv_slots.size() && eng->kv_slots[id].cap_ctx >= need_ctx);
-            if ((fits && !best_fits) || (fits == best_fits && id < best_id)) {
+            bool better = false;
+            if (m > best_match) better = true;
+            else if (m == best_match) {
+                if (fits && !best_fits) better = true;
+                else if (fits == best_fits && id < best_id) better = true;
+            }
+            if (better) {
                 best_idx = i;
+                best_match = m;
                 best_fits = fits;
                 best_id = id;
             }
@@ -481,7 +495,7 @@ public:
                 // Zero-penalty c1 / full-burst c4/c8/c16 coalescing:
                 // Only wait (up to 25 ms) if OTHER HTTP threads are actively tokenizing right now!
                 if (inflight_tok.load(std::memory_order_acquire) > 0u && pending.size() < free_slots.size()) {
-                    pend_cv.wait_for(lk, std::chrono::milliseconds(25), [&]() {
+                    pend_cv.wait_for(lk, std::chrono::milliseconds(40), [&]() {
                         return (inflight_tok.load(std::memory_order_acquire) == 0u) ||
                                (pending.size() >= free_slots.size()) || stop_flag.load();
                     });
@@ -521,11 +535,11 @@ public:
 
             if (batch_reqs.size() >= 2u) {
                 uint32_t n = (uint32_t)batch_reqs.size();
-                uint32_t sids[16];
-                const int32_t* tptrs[16];
-                uint32_t lens[16];
-                SampleParams sps[16];
-                int32_t ftoks[16];
+                uint32_t sids[Glm53Engine::MAX_SLOTS_CAP];
+                const int32_t* tptrs[Glm53Engine::MAX_SLOTS_CAP];
+                uint32_t lens[Glm53Engine::MAX_SLOTS_CAP];
+                SampleParams sps[Glm53Engine::MAX_SLOTS_CAP];
+                int32_t ftoks[Glm53Engine::MAX_SLOTS_CAP];
                 for (uint32_t k = 0; k < n; ++k) {
                     lens[k] = (uint32_t)batch_reqs[k]->prompt_ids.size();
                     sids[k] = pick_free_slot(lens[k] + 512u);
@@ -542,7 +556,7 @@ public:
             for (auto& req : solo_reqs) {
                 if (req->cancelled.load(std::memory_order_relaxed)) continue;
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
-                uint32_t sid = pick_free_slot(plen + 512u);
+                uint32_t sid = pick_free_slot(plen + 512u, req->prompt_ids.data(), plen);
                 uint32_t cached = 0;
                 int32_t first_tok = eng->prefill(sid, req->prompt_ids.data(), plen, req->sp, &cached);
                 finish_admitted_slot(sid, req, plen, cached, first_tok);
@@ -573,6 +587,7 @@ public:
             }
             for (uint32_t sid : drop) {
                 active.erase(sid);
+                eng->mark_slot_idle(sid);
                 free_slots.push_back(sid);
             }
             if (active.empty()) continue;
@@ -582,11 +597,12 @@ public:
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[16];
-                int n_em = eng->decode_step_mtp(sid, out_buf, std::min(rem, 12), -1);
+                int32_t out_buf[72];
+                int n_em = eng->decode_step_mtp(sid, out_buf, std::min(rem, 64), -1);
                 sync_stats();
                 if (n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     active.erase(sid);
+                    eng->mark_slot_idle(sid);
                     free_slots.push_back(sid);
                 }
             } else {
@@ -617,6 +633,7 @@ public:
                         done.gen_tokens = sl.gen_tokens;
                         sl.req->push_event(done);
                         active.erase(sid);
+                        eng->mark_slot_idle(sid);
                         free_slots.push_back(sid);
                     }
                     continue;
@@ -626,6 +643,7 @@ public:
                     auto& sl = active[sid];
                     if (handle_tokens(sl, out_b[i], cnts[i])) {
                         active.erase(sid);
+                        eng->mark_slot_idle(sid);
                         free_slots.push_back(sid);
                     }
                 }
@@ -1374,7 +1392,7 @@ int main(int argc, char** argv) {
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8119;
     uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u;
-    uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 16u;
+    uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 32u;
     std::string metallib;
     std::string repo_dir = ".";
 
@@ -1399,7 +1417,20 @@ int main(int argc, char** argv) {
     if (metallib.empty()) {
         std::string cand_lib = repo_dir + "/build/glm53_4bit.metallib";
         std::string cand_src = repo_dir + "/metal/kernels_glm53_4bit.metal";
-        metallib = (access(cand_lib.c_str(), R_OK) == 0) ? cand_lib : cand_src;
+        bool lib_fresh = false;
+        struct stat st_lib{}, st_src{};
+        if (stat(cand_lib.c_str(), &st_lib) == 0) {
+            lib_fresh = true;
+            const char* srcs[] = {"common.metal", "kernels_glm53_4bit.metal", "kernels_r4.metal", "kernels_r6.metal"};
+            for (const char* fn : srcs) {
+                std::string spath = repo_dir + "/metal/" + fn;
+                if (stat(spath.c_str(), &st_src) == 0 && st_src.st_mtime > st_lib.st_mtime) {
+                    lib_fresh = false;
+                    break;
+                }
+            }
+        }
+        metallib = lib_fresh ? cand_lib : cand_src;
     }
 
     auto t0 = std::chrono::steady_clock::now();

@@ -231,6 +231,60 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (mode == "r7") {
+        printf("\n=== MOVE 37 R7 CLI VERIFICATION: B=32/64/96 PARITY + LIVE-SLOT SUB-PREFIX + C32 ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+        eng.ecfg.enable_prefix_cache = true;
+        int32_t ref4 = eng.prefill(0, p4k.data(), 4096, sp);
+        eng.mark_slot_idle(0);
+        uint32_t cached_ex = 0;
+        double t0 = now_s(); int32_t ex_tok = eng.prefill(0, p4k.data(), 4096, sp, &cached_ex); double dt_ex = (now_s() - t0) * 1000.0;
+        eng.mark_slot_idle(0);
+        std::vector<int32_t> p4k_edit = p4k;
+        for (int i = 0; i < 8; ++i) p4k_edit[4088 + i] = 2000 + i;
+        uint32_t cached_ed = 0;
+        t0 = now_s(); int32_t ed_tok = eng.prefill(0, p4k_edit.data(), 4096, sp, &cached_ed); double dt_ed = (now_s() - t0) * 1000.0;
+        eng.ecfg.enable_prefix_cache = false;
+        int32_t ed_ref = eng.prefill(1, p4k_edit.data(), 4096, sp);
+        eng.mark_slot_idle(0); eng.mark_slot_idle(1);
+        printf("  [4K Live Exact] cached=%u/4096 | %.1f ms | %s\n", cached_ex, dt_ex, ex_tok==ref4?"PASS":"DIFF");
+        printf("  [4K Live Edit ] cached=%u/4096 | %.1f ms | %s\n", cached_ed, dt_ed, ed_tok==ed_ref?"PASS":"DIFF");
+
+        std::vector<int32_t> p96(96);
+        for (uint32_t i = 0; i < 96; ++i) p96[i] = 1000 + (int32_t)((i * 53u + 7u) % 8000u);
+        for (uint32_t vb : {32u, 64u, 96u}) {
+            eng.ecfg.r6_moe_split_th = -1; int32_t r_bm = eng.prefill(0, p96.data(), vb, sp);
+            eng.ecfg.r6_moe_split_th = 2;  int32_t r_sp = eng.prefill(0, p96.data(), vb, sp);
+            printf("  [B=%2u parity] BM128=%d | R7_Split=%d (%s)\n", vb, r_bm, r_sp, r_sp==r_bm?"PASS":"DIFF");
+        }
+        eng.mark_slot_idle(0);
+
+        eng.ecfg.r6_moe_split_th = 2; eng.ecfg.bayes_prune_mode = 2; eng.ecfg.c4_mtp_k = 3;
+        const int32_t p0[] = {3838, 374, 220, 99419, 353, 220, 99619, 30, 21754, 25};
+        const int32_t p1[] = {10445, 264, 4947, 13027, 4195, 315, 79565, 1667, 5047, 13};
+        const int32_t p2[] = {849, 21435, 1246, 8162, 23244, 38126, 4944, 323, 14658, 13};
+        const int32_t p3[] = {2028, 374, 264, 5977, 1023, 1419, 304, 15249, 389, 1495, 13};
+        const int32_t* ps4[4] = {p0, p1, p2, p3};
+        const uint32_t pl4[4] = {10, 10, 10, 11};
+        uint32_t sls[32]; const int32_t* tptrs[32]; uint32_t lens[32]; SampleParams sps[32]; int32_t ftoks[32];
+        for (uint32_t s = 0; s < 32; ++s) { sls[s] = s; tptrs[s] = ps4[s & 3u]; lens[s] = pl4[s & 3u]; sps[s] = sp; }
+        eng.prefill_batch_cold(sls, tptrs, lens, sps, 32, ftoks);
+        eng.stats = StepStats{};
+        double tm0 = now_s(); int tot_t = 0;
+        int32_t out_b[32][4]; int cnts[32];
+        for (int step = 0; step < 24; ++step) {
+            eng.decode_batch_mtp_bayes(sls, 32, out_b, cnts);
+            for (uint32_t s = 0; s < 32; ++s) tot_t += cnts[s];
+        }
+        double dtm = now_s() - tm0;
+        double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+        printf("  [c32 Bayes K=3] %.2f agg tok/s (%.2f/s, %d tok in %.2fs, acc=%.1f%%)\n",
+               tot_t / dtm, (tot_t / 32.0) / dtm, tot_t, dtm, acc);
+        return 0;
+    }
+
     if (mode == "r6w2") {
         printf("\n=== MOVE 37 R6 WAVE 2 A/B: SPLIT-K B=17..64 + NAX ABS/UNEMB + 2-WAY KB INDEXER + C4/C8/C16 ===\n");
         SampleParams sp; sp.temperature = 0.0f;
