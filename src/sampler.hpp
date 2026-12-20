@@ -270,7 +270,7 @@ struct PromptLookupDrafter {
         size_t n = hist.size();
         if (n < 12) return 0;
 
-        static constexpr int k_sched[4] = {7, 15, 31, 63};
+        static constexpr int k_sched[4] = {15, 31, 63, 127};
         auto emit_from = [&](uint32_t pos) -> int {
             int target_d = std::min(max_d, k_sched[std::clamp(streak, 0, 3)]);
             int cnt = 0;

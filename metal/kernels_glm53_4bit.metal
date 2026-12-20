@@ -4346,3 +4346,4 @@ kernel void extract_cand_f32(
 
 #include "kernels_r4.metal"
 #include "kernels_r6.metal"
+#include "kernels_r8.metal"

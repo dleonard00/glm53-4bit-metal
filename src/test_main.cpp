@@ -90,6 +90,106 @@ int main(int argc, char** argv) {
 
     if (mode == "parity") return 0;
 
+    if (mode == "r8") {
+        printf("\n=== MOVE 37 R8 PARITY & VERIFICATION SUITE ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        eng.ecfg.enable_prefix_cache = false;
+
+        // 1. B = 32, 64, 96, 128 exact parity (R7 Ctrl vs R8 Winner)
+        std::vector<int32_t> p128(128);
+        for (uint32_t i = 0; i < 128; ++i) p128[i] = 1000 + (int32_t)((i * 53u + 7u) % 8000u);
+        int b_pass = 0;
+        for (uint32_t vb : {32u, 64u, 96u, 128u}) {
+            eng.ecfg.r8_dense_bm64 = false; eng.ecfg.r8_sdpa_nax33 = false; eng.ecfg.r8_moe_3way = false;
+            int32_t ref_tok = eng.prefill(0, p128.data(), vb, sp);
+            eng.ecfg.r8_dense_bm64 = true; eng.ecfg.r8_sdpa_nax33 = true; eng.ecfg.r8_moe_3way = true;
+            int32_t r8_tok = eng.prefill(0, p128.data(), vb, sp);
+            bool ok = (r8_tok == ref_tok);
+            if (ok) b_pass++;
+            printf("  [B=%3u parity] ref=%d r8=%d (%s)\n", vb, ref_tok, r8_tok, ok ? "PASS" : "DIFF");
+        }
+
+        // 2. c1 2-CB Bank-2 Chained Draft exactness (64 tokens x 2 prompts)
+        const int32_t c1_p1[] = {3838, 374, 220, 99419, 353, 220, 99619, 30, 21754, 25};
+        const int32_t c1_p2[] = {791, 2520, 315, 459, 6462, 13, 311, 2005, 264, 1511, 315, 5219, 304, 13325, 11, 358, 1205, 264, 729, 430, 5097, 264, 1160, 315, 15750, 323, 4780, 279, 5219, 449, 1022, 1020, 13};
+        const int32_t* ps[2] = {c1_p1, c1_p2};
+        uint32_t plens[2] = {10u, (uint32_t)(sizeof(c1_p2)/sizeof(c1_p2[0]))};
+        int c1_m = 0, c1_tot = 0;
+        for (int pi = 0; pi < 2; ++pi) {
+            eng.ecfg.r8_c1_chain_mode = 0;
+            int32_t t0 = eng.prefill(0, ps[pi], plens[pi], sp);
+            std::vector<int32_t> s0 = {t0};
+            while ((int)s0.size() < 64) { int32_t b[16]; int n = eng.decode_step_mtp(0, b, 64 - (int)s0.size()); for (int j=0;j<n;++j) s0.push_back(b[j]); }
+            eng.ecfg.r8_c1_chain_mode = 1;
+            int32_t t1 = eng.prefill(0, ps[pi], plens[pi], sp);
+            std::vector<int32_t> s1 = {t1};
+            while ((int)s1.size() < 64) { int32_t b[16]; int n = eng.decode_step_mtp(0, b, 64 - (int)s1.size()); for (int j=0;j<n;++j) s1.push_back(b[j]); }
+            for (size_t j = 0; j < std::min(s0.size(), s1.size()); ++j) { if (s0[j] == s1[j]) c1_m++; c1_tot++; }
+        }
+        printf("  [c1 2-CB Chain parity] %d/%d (%s)\n", c1_m, c1_tot, c1_m == c1_tot ? "PASS" : "DIFF");
+        printf("  [R8 SUITE SUMMARY] B32..128=%d/4 | c1_2CB=%d/%d | %s\n",
+               b_pass, c1_m, c1_tot, (b_pass == 4 && c1_m == c1_tot) ? "ALL PASS" : "FAIL");
+        return (b_pass == 4 && c1_m == c1_tot) ? 0 : 1;
+    }
+
+    if (mode == "r8prof") {
+        printf("\n=== MOVE 37 R8 BASELINE PROFILE (L6 B=1..192 + LM_HEAD + 4K/16K + C16/C32) ===\n");
+        SampleParams sp; sp.temperature = 0.0f;
+        std::vector<int32_t> p4k(4096);
+        for (uint32_t i = 0; i < 4096; ++i) p4k[i] = 1000 + (int32_t)((i * 37u + (i / 23u) * 13u) % 8000u);
+        eng.prefill(0, p4k.data(), 4096, sp);
+
+        printf("\n--- 1. Layer 6 Decode/Verify Breakdown (real diverse activations, pos=128) ---\n");
+        for (uint32_t B : {1u, 4u, 16u, 32u, 48u, 64u, 96u, 128u, 192u}) {
+            eng.profile_layer(6, B, 128);
+        }
+
+        printf("\n--- 2. lm_head (N=154880, K=6144) Timing ---\n");
+        for (uint32_t B : {1u, 4u, 16u, 32u, 48u, 64u, 96u}) {
+            mm_cmd_set_bank(eng.ctx, 0);
+            mm_cmd_begin(eng.ctx);
+            mm_enc_begin(eng.ctx);
+            eng.disp_q4(eng.b_h_norm.gpu_addr, eng.weights.lm_head, eng.b_logits.gpu_addr, B, 0u);
+            mm_enc_end(eng.ctx);
+            MMCommitTiming t{};
+            mm_cmd_submit_and_wait(eng.ctx, &t);
+            printf("  [lm_head B=%3u] gpu=%.2f ms\n", B, (t.gpu_end_ns - t.gpu_start_ns) / 1e6);
+        }
+
+        printf("\n--- 3. Layer 6 Prefill Breakdown (4K NonAbs vs Abs, 16K 2x8252) ---\n");
+        eng.profile_layer(6, 4096, 0);
+        eng.profile_r5_nonabs(6, 4096, 0);
+        eng.profile_layer(6, 8252, 0);
+        eng.profile_layer(6, 8252, 8252);
+
+        printf("\n--- 4. Diverse c16 & c32 CLI Throughput (16 steps, 32 distinct prompts!) ---\n");
+        eng.ecfg.r6_moe_split_th = 2; eng.ecfg.bayes_prune_mode = 2; eng.ecfg.c4_mtp_k = 3;
+        std::vector<std::vector<int32_t>> p32(32);
+        for (uint32_t s = 0; s < 32; ++s) {
+            p32[s].resize(24);
+            for (uint32_t j = 0; j < 24; ++j) p32[s][j] = 500 + (int32_t)(((s + 1u) * 197u + j * 41u) % 12000u);
+        }
+        for (uint32_t ns : {16u, 32u}) {
+            uint32_t sls[32]; const int32_t* tptrs[32]; uint32_t lens[32]; SampleParams sps[32]; int32_t ftoks[32];
+            for (uint32_t s = 0; s < ns; ++s) { sls[s] = s; tptrs[s] = p32[s].data(); lens[s] = 24u; sps[s] = sp; }
+            double tp0 = now_s();
+            eng.prefill_batch_cold(sls, tptrs, lens, sps, ns, ftoks);
+            double dtp = (now_s() - tp0) * 1000.0;
+            eng.stats = StepStats{};
+            double tm0 = now_s(); int tot_t = 0;
+            int32_t out_b[32][4]; int cnts[32];
+            for (int step = 0; step < 16; ++step) {
+                eng.decode_batch_mtp_bayes(sls, ns, out_b, cnts);
+                for (uint32_t s = 0; s < ns; ++s) tot_t += cnts[s];
+            }
+            double dtm = now_s() - tm0;
+            double acc = eng.stats.mtp_drafted ? (100.0 * eng.stats.mtp_accepted / eng.stats.mtp_drafted) : 0.0;
+            printf("  [c%2u diverse32] pf_cold=%.1fms | %.2f agg tok/s (%.2f/s, %d tok in %.2fs, acc=%.1f%%)\n",
+                   ns, dtp, tot_t / dtm, (tot_t / (double)ns) / dtm, tot_t, dtm, acc);
+        }
+        return 0;
+    }
+
     if (mode == "w2prof") {
         printf("\n=== WAVE 2B+3 DECODE, SPLIT-K NAX, C4 K=3 & GPU PREFIX CACHE A/B ===\n");
         for (uint32_t mmin : {17u, 5u}) {

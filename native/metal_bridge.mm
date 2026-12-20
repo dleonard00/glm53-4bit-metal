@@ -55,6 +55,7 @@ struct MMContext {
     id<MTL4CommandAllocator> allocators[CMD_RING];
     id<MTL4CommandBuffer> cmdbufs[CMD_RING];
     dispatch_semaphore_t slot_sems[CMD_RING];
+    uint64_t slot_event[CMD_RING];
     id<MTL4CommandBuffer> cmdbuf; // active slot for current encoding
     int ring_idx;
     id<MTL4ComputeCommandEncoder> encoder;
@@ -598,6 +599,11 @@ int mm_cmd_begin(MMContext* ctx) {
         }
         ctx->ring_idx = (ctx->ring_idx + 1) % CMD_RING;
         ctx->cmd_id++;
+        uint64_t prev_ev = ctx->slot_event[ctx->ring_idx];
+        if (prev_ev > 0 && ctx->event.signaledValue < prev_ev) {
+            [ctx->event waitUntilSignaledValue:prev_ev timeoutMS:60000];
+        }
+        ctx->slot_event[ctx->ring_idx] = 0;
         id<MTL4CommandAllocator> alloc = ctx->allocators[ctx->ring_idx];
         ctx->cmdbuf = ctx->cmdbufs[ctx->ring_idx];
         [alloc reset];
@@ -626,6 +632,7 @@ int mm_cmd_chain_bank(MMContext* ctx, int next_bank) {
         uint64_t ev_val = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:ev_val];
+        ctx->slot_event[ctx->ring_idx] = ev_val;
 
         ctx->active_bank = next_bank;
         ctx->queue = ctx->queues[next_bank];
@@ -637,6 +644,11 @@ int mm_cmd_chain_bank(MMContext* ctx, int next_bank) {
 
         ctx->ring_idx = (ctx->ring_idx + 1) % CMD_RING;
         ctx->cmd_id++;
+        uint64_t prev_ev = ctx->slot_event[ctx->ring_idx];
+        if (prev_ev > 0 && ctx->event.signaledValue < prev_ev) {
+            [ctx->event waitUntilSignaledValue:prev_ev timeoutMS:60000];
+        }
+        ctx->slot_event[ctx->ring_idx] = 0;
         id<MTL4CommandAllocator> alloc = ctx->allocators[ctx->ring_idx];
         ctx->cmdbuf = ctx->cmdbufs[ctx->ring_idx];
         [alloc reset];
@@ -736,7 +748,7 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     return 0;
 }
 
-static int g_spin_mode = -1; // lazy init from GLM53_SPIN_MODE (default 3 = adaptive tail P-core spin)
+static int g_spin_mode = -1; // lazy init from GLM53_SPIN_MODE (default 0 = hybrid spin)
 
 static int get_spin_mode(void) {
     if (g_spin_mode < 0) {
@@ -753,6 +765,50 @@ void mm_set_spin_mode(int mode) {
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+}
+
+uint64_t mm_cmd_submit_event(MMContext* ctx) {
+    if (!ctx) return 0;
+    [ctx->cmdbuf endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+    uint64_t target = ++ctx->event_counter;
+    [ctx->queue commit:cbs count:1];
+    [ctx->queue signalEvent:ctx->event value:target];
+    ctx->slot_event[ctx->ring_idx] = target;
+    return target;
+}
+
+void mm_cmd_queue_wait_event(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return;
+    [ctx->queue waitForEvent:ctx->event value:ticket];
+}
+
+int mm_cmd_wait_event(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return 0;
+    if (ctx->event.signaledValue >= ticket) return 0;
+    int mode = get_spin_mode();
+    uint64_t spin_start = monotonic_ns();
+    if (mode == 1) {
+        if (![ctx->event waitUntilSignaledValue:ticket timeoutMS:60000]) {
+            fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
+            return -1;
+        }
+        return 0;
+    }
+    uint64_t spin_cap_ns = (mode == 0) ? 15000000ULL : 180000000ULL;
+    while (ctx->event.signaledValue < ticket) {
+        if ((monotonic_ns() - spin_start) > spin_cap_ns) {
+            if (![ctx->event waitUntilSignaledValue:ticket timeoutMS:60000]) {
+                fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
+                return -1;
+            }
+            break;
+        }
+        #if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+        #endif
+    }
+    return 0;
 }
 
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {

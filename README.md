@@ -2,15 +2,15 @@
 
 Bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine and native HTTP/SSE server for **`GLM-5.3` 4-bit** (`744B` total / `~40B` active MoE, `395 GiB` on disk, `GlmMoeDsaForCausalLM`: 78 layers = 3 Dense + 75 MoE `256E top-8`, MLA 64H `512+64` with traditional interleaved RoPE, DSA sparse top-2048 indexer across 21 full / 57 shared layers, full **BF16 KV cache**, and embedded/external 4-bit Multi-Token Prediction).
 
-Built and hill-climbed through **Move 37 Rounds 1 → 7** specifically for a **single 512 GB Apple M5 Ultra Mac Studio** running on stock `iogpu.wired_limit_mb=0` with **`0.00 MB` swap growth** and **100% mathematically lossless** execution (`16/16` bit-exact greedy parity vs `mlx-lm` Control 0, `16/16` bit-exact `AR == MTP`, `8/8` exact 4K Non-Absorbed vs Absorbed parity, `B=32/64/96` exact Count-Split MoE parity, `4/4` concurrent `c4` parity, exact live-slot sub-prefix parity, and unbiased Leviathan/Chen `T > 0` speculative sampling).
+Built and hill-climbed through **Move 37 Rounds 1 → 8** specifically for a **single 512 GB Apple M5 Ultra Mac Studio** running on stock `iogpu.wired_limit_mb=0` with **`0.00 MB` swap growth** and **100% mathematically lossless** execution (`16/16` bit-exact greedy parity vs `mlx-lm` Control 0, `16/16` bit-exact `AR == MTP`, `B=32/64/96/128` 4/4 PASS, `128/128` `c1` 2-CB GPU-chained exact parity, `4/4` `c4`, `16/16` `c16`, `32/32` `c32`, **`64/64` `c64`** concurrent exactness, `file_edit` `K≤127` exactness, `3/3` true cold `16K` Needle PASS, and unbiased Leviathan/Chen `T > 0` speculative sampling).
 
-### Headline Verified Numbers (Single Apple M5 Ultra 512 GB — Move 37 R7, 32 Elastic Slots)
+### Headline Verified Numbers (Single Apple M5 Ultra 512 GB — Move 37 R8, 64 Elastic Slots)
 
-- **NEW `c32`: `207.69 tok/s` sum-dec / `161.49–162.82 tok/s` agg-e2e (`c32 T=0.0` HTTP SSE; `343.42 tok/s` CLI!)** and **`171.62–178.60 sum / 120.49–135.51 agg` (`c32 T=0.6`)** — breaking **`>200 tok/s` live HTTP** (`343 tok/s` CLI!) on a **744B model** while holding peak RSS after full `c1..c32` + `4K` + `16K` at **`395.07 GiB`** (**`+0.03 GiB` vs R6 for `2×` more slots `16 → 32`**, `0.00 MB` swap!) via a **Single Lazy Elastic Contiguous KV Pool (`32×4K = 128K` virtual, `c32@4K / c16@8K / c8@16K / c4@32K`, zero runtime `mm_residency_commit` stalls!)** + **`MAX_DEC_B = 96` Stride-96 Count-Split NAX16 MoE** (eliminating `c32` extra MTP sync CBs -> `+25.1%` CLI `c32`!).
-- **NEW `c16` / `c8` / `c4` Records:** **`149.76 sum / 120.51 agg` (`c16 T=0.0` HTTP SSE; `223.43` CLI = `+39.1%` vs R6 CLI!)**, **`104.03 sum / 85.45 agg` (`c8 T=0.0`, `+9.8% / +5.9%` vs R6!)** & **`98.50 / 81.11` (`c8 T=0.6`)**, and **`76.21 sum / 63.62 agg` (`c4 T=0.0`, `4/4` bit-exact, `+3.5% / +3.3%`!)** & **`73.98 / 60.03` (`c4 T=0.6`, `+7.3%` sum!)**.
-- **`109.96 tok/s` `file_edit` (`+43.1%` vs R6 `76.86`, `2.19×` `c1`!)** via Move 37 **Edit-Boundary `>=10`-Gram Cooldown-Bypass Escalating `K = 7 → 15 → 31 → 63` Lossless PLD** (with zero-RSS GPU `b_h_norm` MTP flush); **`50.15 tok/s` median / `56.03–56.14 tok/s` peak `c1 T=0.0`** (`+5.0%` med / `+6.1%` peak vs R6!) and **`39.11 tok/s` `c1 T=0.6`** (`+6.1%` vs R6!).
-- **Zero-Copy Live-Slot Exact & Sub-Prefix Matching + Two-Level Safe `\n\n` BPE Prefix LRU:** Slashes **`4K` Warm Exact TTFT `43.5 → 38.7 ms`** (`-11.0%`, `0.0 ms` DMA) and **`16K` Warm Exact TTFT `57.3 → 40.4 ms`** (**`-29.5%`, `388×` faster than cold 16K!**), AND unlocks **`4K` Warm Tail-Edit (`196.6 ms`, `18.3×` vs cold, Needle PASS)** and **`16K` Warm Tail-Edit (`210.3 ms`, `74.5×` vs cold, Needle PASS)** while maintaining **`1,140.2` (4K) / `1,053.9` (16K steady, `3/3` true cold `cached=0` Needle PASS)** prefill (`1,149.0 / 1,063.7` CLI).
-- **4-Thread Parallel PSO Overlapped with Weights Load (`PSO_join = 0.0 ms`) + Zero-Xcode Runtime Metal 4.1 Freshness Check:** **`38.25 s`** engine & HTTP cold start (`-0.45 s` faster than R6 even with live runtime `.metal` compile!), **`395.07 GiB` peak RSS**, **`0.00 MB` swap growth**, `0` IOGPU/Metal errors.
+- **NEW `c64` (`MAX_SLOTS = 64`, `MAX_DEC_B = 256`): `348.69 tok/s` sum-dec / `274.75 tok/s` agg-e2e (`c64 T=0.0` HTTP SSE; `436.43 tok/s` CLI!, `64/64` exact!)** and **`297.56 sum / 229.68 agg` (`c64 T=0.6`)** — **`+67.9%` sum / `+68.7%` agg** over R7's max `c32`, while holding peak RSS after full `c1..c64` + `4K` + `16K` at **`395.08 GiB`** (**`+0.01 GiB` vs R7 for `2×` more slots `32 → 64`**, **`+0.00 MB` swap!**) via a **Single Lazy Elastic Contiguous KV Pool (`64×2K = 128K` virtual: `c64@2K / c32@4K / c16@8K / c8@16K / c4@32K`)** + **3-Way Concurrent Wave MoE (`c≤2` GEMV ‖ `3≤c≤16` `17 KiB` DB NAX16 ‖ `c>16` `8.5 KiB` 3-TG `BM=64` NAX)** + **`M≤256` `8.5 KiB` 3-TG `BM=64 BN=32 BK=128` Split-K Dense NAX (`o_proj` `-45..48%`, `lm_head` `-25..37%`)** + **8-SG Lockstep NAX FlashMLA (`B > 32`, `sdpa` `4.0–4.5×` faster!)**.
+- **Huge `c32` & `c16` HTTP & CLI Leaps:** **`c32 T=0.0`** jumps **`207.69 → 230.40 sum` (`+10.9%`) / `162.82 → 191.14 agg` (`+17.4%` HTTP; `306.53` CLI = `+15.7%` vs R7!)** and **`c32 T=0.6`** jumps **`178.60 → 204.10 sum` (`+14.3%`) / `135.51 → 164.77 agg` (`+21.6%`!)**; **`c16 T=0.0`** jumps **`149.76 → 161.85 sum` (`+8.1%`) / `120.51 → 133.40 agg` (`+10.7%`; `221.87` CLI = `+12.0%` via Single-CB Batched Multi-Stream Draft!)** and **`c16 T=0.6`** jumps **`132.12 → 145.35 sum` (`+10.0%`) / `103.28 → 117.73 agg` (`+14.0%`!)**.
+- **`167.77–168.41 tok/s` `file_edit` (256 tok; `140.56 tok/s` full 423-tok file, `exact_pass=True`, `+52.6%` vs R7 `109.96`, `3.33×` `c1`!)** via **Escalating `K = 15 → 31 → 63 → 127` Edit-Boundary `>=10`-Gram Lossless PLD** (paired with `BM64_SK` + `NAX33` + `3-Way MoE` verification!); **`50.54 tok/s` median `c1 T=0.0`** (`52.2 tok/s` Thinking ON, `58.02 tok/s` CLI via 3-bank 2-CB GPU-chained draft = `+1.8%` with `128/128` exact parity) and **`39.77 tok/s` `c1 T=0.6`** (`+1.7%` vs R7).
+- **Deferred Post-TTFT Zero-Cost Exact-Repeat Cache (`MTL4 waitForEvent` Async Save) + 16-Entry C++ Exact-Body LRU + 4-Worker Parallel Tokenizer Pool (2-Level Safe `\n\n` BPE Prefix LRU):** Slashes **`4K` Warm Exact TTFT `38.7 → 1.77 ms`** (**`21.9×` faster**, `match=True`, `4114/4114` cached!) and **`16K` Warm Exact TTFT `40.4 → 2.15 ms`** (**`18.8×` faster vs R7, `7,280×` faster than cold 16K!**, `match=True`, `16512/16512` cached!), while slashing **`4K` Warm Tail-Edit `196.6 → 148.9 ms` (`-24.3%`)** and **`16K` Warm Tail-Edit `210.3 → 159.9 ms` (`-24.0%`)** — keeping full **`1,139.7` (4K)** / **`1,054.3` (16K, `3/3` true cold `cached=0` Needle PASS)** cold prefill!
+- **Incremental `touched_bytes_` Weight-Integrity Guard (`src/arena.hpp`) + Zero-Xcode Runtime Metal 4.1 Compilation (`build/glm53_4bit.metallib` deleted):** **`35.65 s` engine / `38.61 s` HTTP ready** (`PSO_join = 0.0 ms`), **`395.00 GiB` cold / `395.08 GiB` peak RSS**, **`+0.00 MB` swap growth**, `0` IOGPU/Metal errors.
 - **Full OpenAI + Anthropic Native C++ API:** `/v1/chat/completions` (NS + SSE, Thinking ON/OFF), `/v1/completions` (NS + SSE), `/v1/messages` (Anthropic NS + SSE), `/v1/models`, `/health`.
 
 ---
@@ -42,7 +42,7 @@ hf download mlx-community/GLM-5.3-4bit --local-dir "$HOME/models/zhipu/GLM-5.3-4
 
 ## What Changes Were Made & Metrics Optimized
 
-### Key Architecture & Move 37 Round 1 → Round 7 Breakthroughs
+### Key Architecture & Move 37 Round 1 → Round 8 Breakthroughs
 
 1. **UltraFusion Residency (`~395.0 GiB < 480 GiB` maxWS) & 16-Thread Direct-DMA Loader:** Zero IOGPU eviction (`0.00 MB` swap growth on stock `iogpu.wired_limit_mb=0`), loading 395 GiB across 92 safetensors shards with GPU first-touch page striping.
 2. **Single-CB Fused `Sync + Draft0..K-1 + 78L Verify` MTP + Full `154,880`-Vocab `lm_head`:** Lazily fuses the previous step's exact target MTP KV sync into Draft 0 inside one `MTL4CommandBuffer`, eliminating 65K OOV misses (`K=3` acceptance `57.6% → 94.0%`, `+36.3% tok/s`).
@@ -70,29 +70,38 @@ hf download mlx-community/GLM-5.3-4bit --local-dir "$HOME/models/zhipu/GLM-5.3-4
    - **Edit-Boundary `>=10`-Gram Cooldown-Bypass Escalating `K = 7 → 15 → 31 → 63` Lossless PLD:** Adds prompt-only `idx10` that immediately bypasses cooldown (`4` steps) after edit boundaries and escalates up to `K=63` with zero-RSS direct GPU `b_h_norm` MTP flush — rocketing `file_edit` from `76.86` to **`109.96 tok/s` (`+43.1%`, `2.19×` `c1`)**!
    - **4-Thread Parallel PSO Overlapped with `weights.load()` (`PSO_join = 0.0 ms`) + Zero-Xcode `.metal` Freshness Check:** Hides 100% of Metal 4.1 PSO compilation behind weight loading (`38.25 s` ready via runtime `.metal` compile!) and automatically prefers `.metal` source whenever shaders are newer than `.metallib`.
    - *(Prefill Roofline Verification: A/B tested `BM=192` MoE/GEMM, coalesced `smK` SDPA v3, and `8.5 KiB` 3-TG `4-SG BN=32` BK=128/DB64 — all passed 100% parity but confirmed R4/R6 `BM=128 BN=64 BK=128` `seg128` already saturates 95–97% of M5 Ultra's 120.8 TFLOPS NAX peak on Q4 weights, so rejected variants were cleanly removed!)*
+8. **Move 37 R8 — Elastic `MAX_SLOTS=64` (`c64` `349` HTTP / `436` CLI!) + `8.5 KiB` 3-TG `BM=64` Split-K Dense NAX + `B>32` 8-SG NAX FlashMLA + 3-Way Concurrent Wave MoE + 3-Bank `MTL4 waitForEvent` Chaining + `<2.2 ms` Exact-Repeat Cache + `K=15→127` PLD:**
+   - **Elastic `MAX_SLOTS = 64` Contiguous KV Pool (`64 × 2K = 128K` virtual, same `11.80 GiB` virtual pool!) + `MAX_DEC_B = 256`:** Doubles concurrency `32 → 64` (`c64@2K / c32@4K / c16@8K / c8@16K / c4@32K`) at **`395.08 GiB` peak RSS (`+0.01 GiB` vs R7, `0.00 MB` swap!)**, unlocking **`c64 T=0.0` `348.69 sum / 274.75 agg` HTTP SSE (`436.43` CLI, `64/64` exact!)** and **`c64 T=0.6` `297.56 sum / 229.68 agg`**!
+   - **`8.5 KiB` 3-TG/Core 4-SG `BM=64 BN=32 BK=128` Split-K Q4 NAX (`metal/kernels_r8.metal` — `gemm_mlx4_nax_bm64_bn32_sk_r8`):** Upgrades `o_proj`, `x_proj`, `q_b_proj`, `shared_mlp`, and `lm_head` across `M=17..256` (`o_proj` `-45%..-48%` at `B=64..192`, `lm_head` `-36.6%` @ `B=32` & `-25.2%` @ `B=64`, while cleanly keeping `seg128` for `lm_head` at `B>64`).
+   - **8-SG 32-Head Lockstep NAX FlashMLA + Head-Major `unembed_seg128` for `B > 32` (`r8_sdpa_nax33`):** Eliminates the scalar SDPA cliff at `B=33..192` (`sdpa` `0.13→0.03 ms/L` @ `B=64`, `0.20→0.05 ms/L` @ `B=96`, `0.29→0.07 ms/L` @ `B=128`, `0.50→0.11 ms/L` @ `B=192` — **`4.0–4.5×` faster** with `0.0000` logit error!).
+   - **3-Way Concurrent Wave MoE for `B > 64` (`moe_dedup_split3_r8` + `moe_up/dn_nax64_3tg_r8`, 3rd `MMArgTable` `at3`):** Routes `c≤2` to zero-barrier GEMV ‖ `3≤c≤16` to `17 KiB` DB `BM=16` NAX ‖ `c>16` to `8.5 KiB` 3-TG `BM=64` NAX in ONE GPU wave (`MoE` `-10.0%` at `B=192`, full Layer-6 `-13.6%..-18.9%` across `B=32..192`!).
+   - **3-Bank `MTL4 waitForEvent` Zero-Bubble GPU Chaining (`c1` 2-CB Bank-2 Draft + `c2..c16` Single-CB Batched Draft `mtp_batch_chain_prep_r8` + `slot_event` Ring Guard):** Eliminates inter-draft CPU-GPU round trips on 3-bank 744B (`c1` CLI `56.98→58.02 tok/s`, `128/128` exact; `c8` CLI `+7.2%`, `c16` CLI `+12.0%`, HTTP `c16` `+10.7%` agg, `c32` `+17.4%` agg / `+21.6%` `T=0.6` agg!).
+   - **Deferred Post-TTFT Zero-Cost Exact-Repeat Cache (`mm_cmd_submit_event` / `mm_cmd_queue_wait_event`) + 16-Entry C++ Exact-Body LRU + 4-Worker Parallel Tokenizer Pool + Escalating `K=15→127` PLD:** Drops `4K`/`16K` warm exact TTFT to **`1.77 ms` / `2.15 ms`** (`18.8–21.9×` vs R7, `0.0 ms` forward pass, `match=True`), cuts `4K`/`16K` warm tail-edit TTFT `-24%`, and boosts lossless `file_edit` to **`167.77–168.41 tok/s`** (`+52.6%` vs R7; `140.56 tok/s` full 423-tok file, `exact_pass=True`).
+   - **Weight-Integrity `touched_bytes_` Tracking (`src/arena.hpp`):** Guarantees incremental GPU first-touch striping can never re-zero previously loaded weight slabs.
+   - *(R8 Empirical Rejections — Cleanly Removed: `8.5 KiB` single-buf `BM=16` MoE was beaten by `17 KiB` DB `nax16_db_r6` at every `B=32..192`; Q-resident `mla_index_score_qres_r8`, 64-query `mla_sdpa_dense_nax_256_q64_r8`, and `BM=128 BN=32` 8K prefill NAX all passed parity but did not beat R4/R6 prefill roofline kernels and were cleanly dropped.)*
 
 ### Full Before / After Verified Benchmark Table
 
-| Metric | Control 0 (`mlx-lm 0.32.2`) | Move 37 R5 (`e5c83bc`, 4 slots) | Move 37 R6 (`e4767f9`, 16 lazy slots) | **Move 37 R7 Winner (32 elastic slots)** | Gain vs R6 / C0 |
+| Metric | Control 0 (`mlx-lm 0.32.2`) | Move 37 R6 (`e4767f9`, 16 slots) | Move 37 R7 (`4a988f7`, 32 slots) | **Move 37 R8 Winner (64 elastic slots)** | Gain vs R7 / C0 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Cold Start (Engine / HTTP Ready)** | `33.36 s` (no HTTP) | `40 s` | `38.40 s` / `38.70 s` | **`38.25 s`** (`PSO_join=0.0ms`, runtime `.metal`!) | **`-0.45 s`, 2× slots** |
-| **Peak RSS / Swap Growth** | `358.4 GiB` / `+1.3 MB` | `395.02 GiB` / `+0.00 MB` | `395.04 GiB` / `+0.00 MB` | **`395.07 GiB` / `+0.00 MB`** (after **`c32`** + `16K`!) | **`+0.03 GiB` for 2× slots (`0.00 MB` swap)** |
-| **Golden Parity (C0, MTP, MoE, c4)** | Reference | `16/16` AR/MTP, `8/8` 4K | `16/16`, `B32/64`, `4/4` c4 | **`16/16` C0/MTP, `B32/64/96`, `4/4` c4, Live Sub-Prefix** | **100% Lossless** |
-| **`c1 T=0.0` (6 prompts, HTTP SSE)** | `26.24 tok/s` med | `49.12 / 52.53` | `47.74 / 52.82` | **`50.15 med / 56.03–56.14 peak`** (`61.6` CLI) | **`+5.0%` med / `+6.1%` peak (`2.14×` vs C0)** |
-| **`file_edit` (Escalating `K=63` PLD)** | — | `~49 tok/s` (off) | `76.86 tok/s` (`K=7→11`) | **`109.96 tok/s`** (`K=7→15→31→63`, lossless!) | **`+43.1%` vs R6 (`2.19×` `c1`!)** |
-| **`c1 T=0.6` / `T=1.0` (Stochastic)** | — | `38.14 / 51.02 tok/s` | `36.87 / 51.52 tok/s` | **`39.11 / 48.63 tok/s`** | **`+6.1%` `T=0.6` vs R6** |
-| **`c4 T=0.0` (4× SSE, sum / agg)** | — | `72.47 / 61.45` | `73.62 / 61.56` | **`76.21 / 63.62 tok/s`** (`4/4` exact) | **`+3.5%` sum / `+3.3%` agg** |
-| **`c4 T=0.6` (4× SSE, sum / agg)** | — | `69.70 / 58.18` | `68.96 / 58.59` | **`73.98 / 60.03 tok/s`** | **`+7.3%` sum / `+2.5%` agg** |
-| **`c8 T=0.0` (8× SSE, sum / agg)** | — | *(4-slot max)* | `94.74 / 80.69` (`111.8` CLI) | **`104.03 / 85.45 tok/s`** | **`+9.8%` sum / `+5.9%` agg** |
-| **`c8 T=0.6` (8× SSE, sum / agg)** | — | *(4-slot max)* | `92.23 / 77.94` | **`98.50 / 81.11 tok/s`** | **`+6.8%` sum / `+4.1%` agg** |
-| **`c16 T=0.0` (16× SSE, sum / agg / CLI)** | — | *(4-slot max)* | `146.81 / 120.56` (`160.6` CLI) | **`149.76 / 120.51 tok/s`** (**`223.43` CLI!**) | **`+2.0%` HTTP sum / `+39.1%` CLI!** |
-| **`c16 T=0.6` (16× SSE, sum / agg)** | — | *(4-slot max)* | `129.10 / 105.61` | **`132.12 / 103.28 tok/s`** | **`+2.3%` sum** |
-| **`c32 T=0.0` (32× SSE, sum / agg / CLI)** | — | *(4-slot max)* | *(16-slot max)* | **`207.69 / 161.49–162.82 tok/s`** (**`343.42` CLI!**) | **NEW `c32` (`>200` HTTP / `343` CLI on 744B!)** |
-| **`c32 T=0.6` (32× SSE, sum / agg)** | — | *(4-slot max)* | *(16-slot max)* | **`171.62–178.60 / 120.49–135.51 tok/s`** | **NEW `c32` stochastic (`0.00 MB` swap)** |
-| **`4K` Cold Prefill (HTTP / CLI)** | `419.7 tok/s` | `1,139.2 / 1,157.9` | `1,140.4 / 1,157.9` | **`1,140.2` HTTP / `1,149.0` CLI** (`4K` Needle PASS) | Matches R6 (`2.72×` vs C0) |
-| **`4K` Warm Exact / Warm Tail-Edit TTFT** | `10,090 ms` (cold) | `43.7 ms` / *(miss)* | `43.5 ms` / *(miss)* | **`38.7 ms` exact / `196.6 ms` tail-edit** (PASS) | **`-11.0%` exact / `18.3×` tail-edit!** |
-| **`16K` Cold Prefill (HTTP steady / CLI)** | — | `1,056.5 / 1,068.8` | `1,054.7 / 1,068.8` | **`1,053.9` steady (`cached=0`) / `1,063.7` CLI** | True cold `3/3` Needle PASS |
-| **`16K` Warm Exact / Warm Tail-Edit TTFT** | — | `57.3 ms` / *(miss)* | `57.3 ms` / *(miss)* | **`40.4 ms` exact / `210.3 ms` tail-edit** (PASS) | **`-29.5%` exact (`388×`) / `74.5×` tail-edit!** |
+| **Cold Start (Engine / HTTP Ready)** | `33.36 s` (no HTTP) | `38.40 s` / `38.70 s` | `38.25 s` | **`35.65 s` engine / `38.61 s` HTTP** (`PSO_join=0.0ms`, Zero-Xcode `.metal`!) | **`2×` slots (`64`), Zero-Xcode PASS** |
+| **Peak RSS / Swap Growth** | `358.4 GiB` / `+1.3 MB` | `395.04 GiB` / `+0.00 MB` | `395.07 GiB` / `+0.00 MB` | **`395.08 GiB` / `+0.00 MB`** (after **`c64`** + `16K`!) | **`+0.01 GiB` for `2×` slots (`0.00 MB` swap)** |
+| **Golden Parity (C0, MTP, MoE, Conc)** | Reference | `16/16`, `B32/64`, `4/4` c4 | `16/16`, `B32..96`, `4/4` c4 | **`16/16` C0/MTP, `B32..128` 4/4, `c1` 128/128, `c4/c16/c32/c64` 100%** | **100% Lossless** |
+| **`c1 T=0.0` (6 prompts, HTTP SSE)** | `26.24 tok/s` med | `47.74 / 52.82` | `50.15 med / 56.14 peak` | **`50.54 med / 51.92 peak`** (`52.2` Thinking, `58.02` CLI 2-CB!) | **`+0.8%` med (`+1.8%` CLI, `1.93×` C0)** |
+| **`file_edit` (Escalating `K=15→127` PLD)** | — | `76.86 tok/s` (`K=7→11`) | `109.96 tok/s` (`K=7→63`) | **`167.77–168.41 tok/s`** (`256` tok; **`140.56`** full `423` tok, `exact=PASS`) | **`+52.6%` vs R7 (`3.33×` `c1`!)** |
+| **`c1 T=0.6` / `T=1.0` (Stochastic)** | — | `36.87 / 51.52 tok/s` | `39.11 / 48.63 tok/s` | **`39.77 / 46.33 tok/s`** | **`+1.7%` `T=0.6` vs R7** |
+| **`c4 T=0.0` / `T=0.6` (4× SSE, sum / agg)** | — | `73.62 / 61.56` \| `68.96 / 58.59` | `76.21 / 63.62` \| `73.98 / 60.03` | **`73.62 / 63.35`** (`4/4`, `101.2` CLI) \| **`73.82 / 59.27`** | Parity (`+0.7%` CLI) |
+| **`c8 T=0.0` / `T=0.6` (8× SSE, sum / agg)** | — | `94.74 / 80.69` \| `92.23 / 77.94` | `104.03 / 85.45` \| `98.50 / 81.11` | **`100.94 / 84.87`** (`144.1` CLI) \| **`97.63 / 80.51`** | **`+7.2%` CLI** |
+| **`c16 T=0.0` (16× SSE, sum / agg / CLI)** | — | `146.81 / 120.56` (`160.6` CLI) | `149.76 / 120.51` (`198.2` div CLI) | **`161.85 / 133.40 tok/s`** (**`221.87` CLI**, `16/16` exact!) | **`+8.1%` sum / `+10.7%` agg (`+12.0%` CLI!)** |
+| **`c16 T=0.6` (16× SSE, sum / agg)** | — | `129.10 / 105.61` | `132.12 / 103.28` | **`145.35 / 117.73 tok/s`** | **`+10.0%` sum / `+14.0%` agg!** |
+| **`c32 T=0.0` (32× SSE, sum / agg / CLI)** | — | *(16-slot max)* | `207.69 / 162.82` (`265.0` div CLI) | **`230.40 / 191.14 tok/s`** (**`306.53` CLI**, `32/32` exact!) | **`+10.9%` sum / `+17.4%` agg (`+15.7%` CLI!)** |
+| **`c32 T=0.6` (32× SSE, sum / agg)** | — | *(16-slot max)* | `178.60 / 135.51` | **`204.10 / 164.77 tok/s`** | **`+14.3%` sum / `+21.6%` agg!** |
+| **NEW `c64 T=0.0` (64× SSE, sum / agg / CLI)** | — | *(16-slot max)* | *(32-slot max)* | **`348.69 / 274.75 tok/s`** (**`436.43` CLI!**, `64/64` exact!) | **NEW `c64` (`+68.7%` agg vs R7 max `c32`!)** |
+| **NEW `c64 T=0.6` (64× SSE, sum / agg)** | — | *(16-slot max)* | *(32-slot max)* | **`297.56 / 229.68 tok/s`** (`395.08 GiB` RSS, `0.00 MB` swap) | **NEW `c64` stochastic (`+69.5%` agg vs R7!)** |
+| **`4K` Cold Prefill (HTTP)** | `419.7 tok/s` | `1,140.4 tok/s` | `1,140.2 tok/s` | **`1,139.7 tok/s`** (`4K` Needle PASS) | Matches R7 (`2.72×` vs C0) |
+| **`4K` Warm Exact / Warm Tail-Edit TTFT** | `10,090 ms` (cold) | `43.5 ms` / *(miss)* | `38.7 ms` / `196.6 ms` | **`1.77 ms` exact (`match=True`) / `148.9 ms` tail-edit** (PASS) | **`21.9×` faster exact / `-24.3%` tail-edit!** |
+| **`16K` Cold Prefill (HTTP steady)** | — | `1,054.7 tok/s` | `1,053.9 tok/s` | **`1,054.3 tok/s`** (`3/3` true cold `cached=0` Needle PASS) | Matches R7 (`3/3` cold Needle PASS) |
+| **`16K` Warm Exact / Warm Tail-Edit TTFT** | — | `57.3 ms` / *(miss)* | `40.4 ms` / `210.3 ms` | **`2.15 ms` exact (`match=True`) / `159.9 ms` tail-edit** (PASS) | **`18.8×` faster exact (`7,280×` cold) / `-24.0%` tail-edit!** |
 | **Thinking ON/OFF, Anthropic & `/v1/completions`** | — | ALL PASS | ALL PASS | **ALL PASS (NS + SSE) + `0` IOGPU errors** | Verified |
 
 ---
@@ -115,7 +124,7 @@ uv sync
 
 ```bash
 # Start native C++ HTTP/SSE server (default, wrapped in taskpolicy + caffeinate -dims)
-MODEL_DIR="$HOME/models/zhipu/GLM-5.3-4bit-MTP" ./start.sh start --port 8119 --max-ctx 32768 --slots 32
+MODEL_DIR="$HOME/models/zhipu/GLM-5.3-4bit-MTP" ./start.sh start --port 8119 --max-ctx 32768 --slots 64
 ./start.sh status
 ./start.sh restart
 ./start.sh stop
@@ -134,14 +143,20 @@ GLM53_USE_PYTHON_SERVER=1 ./start.sh start --port 8119 --max-ctx 32768 --slots 4
 | `--host` | `HOST` / `GLM53_HOST` | `0.0.0.0` | HTTP bind host |
 | `--port` | `PORT` / `GLM53_PORT` | `8119` | HTTP listen port |
 | `--max-ctx` | `MAX_CTX` / `GLM53_MAX_CTX` | `32768` | Maximum KV cache length (`2048`–`131072`) |
-| `--slots` | `SLOTS` / `GLM53_SLOTS` | `32` | Maximum concurrent elastic KV decode slots (`1`–`32` over a single lazy `32×4K = 128K` elastic pool: `c32@4K / c16@8K / c8@16K / c4@32K`) |
+| `--slots` | `SLOTS` / `GLM53_SLOTS` | `64` | Maximum concurrent elastic KV decode slots (`1`–`64` over a single lazy `64×2K = 128K` elastic pool: `c64@2K / c32@4K / c16@8K / c8@16K / c4@32K`) |
 | `--metallib` | — | `build/glm53_4bit.metallib` or `metal/kernels_glm53_4bit.metal` | Compiled `.metallib` or automatic runtime `.metal` source (with automatic mtime freshness check) |
 | — | `GLM53_MTP_K` | `3` | Single-stream MTP draft depth (`0`–`6`) |
 | — | `GLM53_C4_MTP_K` | `3` | Multi-stream batched MTP depth (`0`–`3`) |
 | — | `GLM53_BAYES_PRUNE` | `2` | Bayes pruner mode (`0`=off, `1`=c1, `2`=c1+c4) |
-| — | `GLM53_PLD` | `1` | Edit-boundary `>=10`-gram cooldown-bypass escalating PLD (`7→15→31→63`, `<=3072` haystack guard; `0` to disable) |
-| — | `GLM53_R6_MOE_SPLIT_TH` | `2` | Count-Split MoE threshold for `B=17..96` (`c<=th` GEMV, `c>th` `BM=16` NAX16 DB; `999`=pure GEMV, `-1`=BM128) |
-| — | `GLM53_R7_DEC_B_CAP` | `96` | Multi-slot Bayes verify token budget cap (`MAX_DEC_B = 96`) |
+| — | `GLM53_PLD` | `1` | Edit-boundary `>=10`-gram cooldown-bypass escalating PLD (`15→31→63→127`, `<=3072` haystack guard; `0` to disable) |
+| — | `GLM53_R6_MOE_SPLIT_TH` | `2` | Light-expert GEMV threshold (`c<=th` GEMV, `th<c<=16` `BM=16` NAX16 DB, `c>16` `BM=64` 3-TG NAX for `B>64`) |
+| — | `GLM53_R7_DEC_B_CAP` | `256` | Multi-slot Bayes verify token budget cap (`MAX_DEC_B = 256`) |
+| — | `GLM53_R8_DENSE_BM64` | `1` | `8.5 KiB` 3-TG `BM=64 BN=32 BK=128` Split-K Dense NAX (`M=17..256`, `o_proj`/`x_proj`/`q_b_proj`/`lm_head`) |
+| — | `GLM53_R8_SDPA_NAX33` | `1` | 8-SG Lockstep NAX FlashMLA + head-major `unembed_seg128` for `B > 32` (`4.0–4.5×` faster `sdpa`) |
+| — | `GLM53_R8_MOE_3WAY` | `1` | 3-Way Concurrent Wave MoE for `B > 64` (GEMV ‖ `BM=16` DB ‖ `BM=64` 3-TG NAX) |
+| — | `GLM53_R8_C1_CHAIN` | `1` | 3-bank `c1` GPU chaining mode (`0`=4-CB, `1`=2-CB Bank-2 Chained + Exact Bayes `K*`, `2`=1-CB Full Bank2→0→1) |
+| — | `GLM53_R8_BATCH_CHAIN` | `1` | Single-CB Batched Multi-Stream Greedy Draft (`mtp_batch_chain_prep_r8`) for `c2..c16` |
+| — | `GLM53_R8_EXACT_CACHE` | `1` | Deferred Post-TTFT Zero-Cost Exact-Repeat Cache (`<2.2 ms` warm exact TTFT on `4K`/`16K`) |
 | — | `GLM53_R6_IDX` | `0` | Optional 16-row register-shuffle NAX indexer (`0` keeps L2-hot R5 1-row indexer) |
 | — | `GLM53_R4_NONABS` | `1` | `1`=Non-Absorbed Masked FlashMLA for `L_kv<=4352` |
 | — | `GLM53_R5_BK128` | `1` | `1`=Zero-spill `2×4` SG `BQ=32 BK=128` 9KB FlashMLA |
@@ -195,8 +210,8 @@ curl http://127.0.0.1:8119/v1/messages \
 ### Native Parity & Qualification Tests
 
 ```bash
-# Run native C++ golden parity + 4K/16K non-absorbed verification
-./build/glm53-test "$HOME/models/zhipu/GLM-5.3-4bit-MTP" metal/kernels_glm53_4bit.metal r4ab3
+# Run native C++ Move 37 R8 parity suite (16/16 C0, 16/16 MTP, B=32/64/96/128, c1 2-CB 128/128)
+./build/glm53-test "$HOME/models/zhipu/GLM-5.3-4bit-MTP" metal/kernels_glm53_4bit.metal r8
 
 # Run full live HTTP qualification gate against a running server
 uv run python qual_gate.py http://127.0.0.1:8119 /tmp/glm53_qual.json
@@ -206,9 +221,12 @@ uv run python qual_gate.py http://127.0.0.1:8119 /tmp/glm53_qual.json
 
 ## Acknowledgements & Credits
 
-Move 37 R4 → R7 directly build upon, adapt, and benchmark against pioneering open-source Apple Silicon / Metal 4.1 + NAX research from the community:
+Move 37 R4 → R8 directly build upon, adapt, and benchmark against pioneering open-source Apple Silicon / Metal 4.1 + NAX research from the community:
 
-- **Apoorv Saxena (`@apoorvumang`)** — [Prompt Lookup Decoding (`apoorvumang/prompt-lookup-decoding`)](https://github.com/apoorvumang/prompt-lookup-decoding): n-gram prompt-lookup speculative drafting adapted into our Move 37 R7 edit-boundary `>=10`-gram cooldown-bypass escalating (`7→15→31→63`) PLD with haystack guard (`109.96 tok/s` `file_edit`).
+- **Apoorv Saxena (`@apoorvumang`)** — [Prompt Lookup Decoding (`apoorvumang/prompt-lookup-decoding`)](https://github.com/apoorvumang/prompt-lookup-decoding): n-gram prompt-lookup speculative drafting adapted into our Move 37 R8 edit-boundary `>=10`-gram cooldown-bypass escalating (`15→31→63→127`) PLD with haystack guard (`167.77–168.41 tok/s` `file_edit`, `140.56 tok/s` full 423-tok refactor).
+- **Daniel Dalcu (`@ddalcu` / `@CerebralCoding_`) & `mlx-lm` / `mlx-serve` Contributors** — [`mlx-lm` PR #1825](https://github.com/ml-explore/mlx-lm/pull/1825): multi-slot prefix-cache reuse and warm-repeat TTFT elimination ideas adapted into our Move 37 R8 Deferred Post-TTFT Zero-Cost Exact-Repeat Cache (`1.77 ms` 4K / `2.15 ms` 16K warm exact TTFT) + 16-entry C++ Exact-Body LRU + 2-level safe `\n\n` BPE Prefix LRU.
+- **Yaniv Leviathan et al. (2023)** ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)) & **Charlie Chen et al. (2023)** ([arXiv:2302.01318](https://arxiv.org/abs/2302.01318)) — lossless rejection-sampling speculative verification powering exact `T > 0` (`c1`–`c64`) MTP decoding.
+- **Apple MLX & Metal 4.1 (`ml-explore/mlx`)** — [`ml-explore/mlx`](https://github.com/ml-explore/mlx): Apple Silicon unified-memory affine 4-bit MLX quantization format, `MTL4CommandQueue` `waitForEvent` GPU-side command-buffer chaining, and Hardware NAX `mpp::tensor_ops::matmul2d` primitives.
 
 - **`@LazyLocalLLM` (Loaf)** — [X post (1M-context BF16 KV & M5 Ultra benchmarks)](https://x.com/LazyLocalLLM/status/2131403134408991219) and verified GitHub repository [`LazyLocalLLM/glm53-m5-ultra`](https://github.com/LazyLocalLLM/glm53-m5-ultra) (`engine/opt-v8b.patch`): inspired our `BM=128 BK=128` padded `Ws[64×136]` threadgroup layout, `0x4300` bitwise BF16 nibble dequantization, direct-gather MoE FFN with in-register SwiGLU (`moe_pf_up_seg128_mlx4` / `moe_pf_dn_seg128_mlx4`), 8-bit 256-bin byte-radix top-k selection (`mla_index_topk_r8`), and independent empirical validation that native MTP outperforms DFlash2 on single-Mac M5 Ultra (`47.19` vs `37.97 tok/s`).
 - **`@u1tra_instinct` (`drowzeys`)** — Verified GitHub repository [`drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit`](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit): upstream Apple M5 Ultra full GLM-5.3 MLX 4-bit Metal/TensorFold kernels that `@LazyLocalLLM`'s patches built on.

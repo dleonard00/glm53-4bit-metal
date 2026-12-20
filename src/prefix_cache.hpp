@@ -17,7 +17,9 @@ struct GpuPrefixSlot {
     uint32_t n_mtp = 0;
     size_t kv_base_off = 0;   // byte offset into pool_buf for n_kv layers
     size_t idx_base_off = 0;  // byte offset into pool_buf for n_idx layers
-    std::vector<uint8_t> last_h; // [H * 2] BF16
+    std::vector<uint8_t> last_h;       // [H * 2] BF16 (h_norm of token n_tok-1 -> for exact-repeat zero-forward!)
+    std::vector<uint8_t> penult_h;     // [H * 2] BF16 (h_norm of token n_tok-2 -> for T>0 exact or n_tok-1 sub-prefix!)
+    int32_t exact_first_tok = -1;      // Deterministic greedy argmax token after tokens[0..n_tok-1]
 };
 
 class PrefixCache {
@@ -60,7 +62,7 @@ public:
         slots_.clear();
     }
 
-    const GpuPrefixSlot* match(const int32_t* tokens, size_t len, uint32_t& out_match_len) {
+    const GpuPrefixSlot* match(const int32_t* tokens, size_t len, uint32_t& out_match_len, bool allow_full_exact = false) {
         out_match_len = 0;
         if (!pool_buf_ || len < 2) return nullptr;
         int best = -1;
@@ -68,7 +70,8 @@ public:
         for (uint32_t i = 0; i < slots_.size(); ++i) {
             const auto& sl = slots_[i];
             if (!sl.valid || sl.n_tok == 0) continue;
-            uint32_t max_cmp = (uint32_t)std::min((size_t)sl.n_tok, len - 1);
+            bool can_exact = allow_full_exact && sl.exact_first_tok >= 0 && (size_t)sl.n_tok == len && !sl.last_h.empty();
+            uint32_t max_cmp = (uint32_t)std::min((size_t)sl.n_tok, can_exact ? len : (len - 1));
             if (max_cmp <= best_len) continue;
             uint32_t m = 0;
             while (m < max_cmp && sl.tokens[m] == tokens[m]) ++m;

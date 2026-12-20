@@ -94,20 +94,35 @@ struct ParsedPrompt {
     float top_p = 1.0f;
     int top_k = 0;
     uint64_t seed = 42;
+    bool random_seed = false;
     std::vector<std::string> stop_strings;
 };
 
 class TokenizerClient {
 public:
-    pid_t pid_ = -1;
-    int to_child_ = -1;
-    int from_child_ = -1;
-    FILE* from_fp_ = nullptr;
-    std::mutex mu_;
+    static constexpr int N_WORKERS = 4;
+    struct Worker {
+        pid_t pid = -1;
+        int to_child = -1;
+        int from_child = -1;
+        FILE* from_fp = nullptr;
+        std::mutex mu;
+    };
+    Worker workers_[N_WORKERS];
+    int n_workers_ = 0;
+    std::atomic<uint32_t> rr_{0};
+
+    // Move 37 R8: C++ Exact-Body LRU Cache (16 entries -> <0.05ms zero-IPC warm exact repeat!)
+    struct ExactEntry {
+        std::string key;
+        ParsedPrompt val;
+    };
+    std::mutex cache_mu_;
+    std::deque<ExactEntry> exact_lru_;
 
     ~TokenizerClient() { stop(); }
 
-    bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
+    bool start_one(Worker& w, const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
         int p_in[2], p_out[2];
         if (pipe(p_in) != 0 || pipe(p_out) != 0) return false;
         pid_t pid = fork();
@@ -123,29 +138,48 @@ public:
         }
         close(p_in[0]);
         close(p_out[1]);
-        pid_ = pid;
-        to_child_ = p_in[1];
-        from_child_ = p_out[0];
-        from_fp_ = fdopen(from_child_, "r");
-        if (!from_fp_) return false;
+        w.pid = pid;
+        w.to_child = p_in[1];
+        w.from_child = p_out[0];
+        w.from_fp = fdopen(w.from_child, "r");
+        if (!w.from_fp) return false;
         char buf[256];
-        if (!fgets(buf, sizeof(buf), from_fp_) || strncmp(buf, "READY", 5) != 0) {
+        if (!fgets(buf, sizeof(buf), w.from_fp) || strncmp(buf, "READY", 5) != 0) {
             fprintf(stderr, "[http] tokenizer_helper failed to become READY\n");
             return false;
         }
-        fprintf(stderr, "[http] Prompt tokenizer helper READY (pid=%d)\n", (int)pid_);
         return true;
     }
 
-    void stop() {
-        if (to_child_ >= 0) { close(to_child_); to_child_ = -1; }
-        if (from_fp_) { fclose(from_fp_); from_fp_ = nullptr; from_child_ = -1; }
-        if (pid_ > 0) {
-            kill(pid_, SIGTERM);
-            int st = 0;
-            waitpid(pid_, &st, 0);
-            pid_ = -1;
+    bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
+        bool ok[N_WORKERS] = {};
+        std::thread th[N_WORKERS];
+        for (int i = 0; i < N_WORKERS; ++i) {
+            th[i] = std::thread([&, i]() { ok[i] = start_one(workers_[i], py_bin, helper_script, model_dir); });
         }
+        for (int i = 0; i < N_WORKERS; ++i) th[i].join();
+        n_workers_ = 0;
+        for (int i = 0; i < N_WORKERS; ++i) {
+            if (ok[i]) n_workers_++;
+            else return false;
+        }
+        fprintf(stderr, "[http] Prompt tokenizer helper pool READY (%d workers, pid0=%d)\n", n_workers_, (int)workers_[0].pid);
+        return n_workers_ > 0;
+    }
+
+    void stop() {
+        for (int i = 0; i < N_WORKERS; ++i) {
+            auto& w = workers_[i];
+            if (w.to_child >= 0) { close(w.to_child); w.to_child = -1; }
+            if (w.from_fp) { fclose(w.from_fp); w.from_fp = nullptr; w.from_child = -1; }
+            if (w.pid > 0) {
+                kill(w.pid, SIGTERM);
+                int st = 0;
+                waitpid(w.pid, &st, 0);
+                w.pid = -1;
+            }
+        }
+        n_workers_ = 0;
     }
 
     static bool write_all(int fd, const char* data, size_t len) {
@@ -163,6 +197,29 @@ public:
     }
 
     ParsedPrompt parse_and_tokenize_ep(const std::string& raw_body, const char* ep_name) {
+        // Fast-path C++ Exact-Body LRU lookup (<0.05ms, zero Python IPC on warm exact repeat!)
+        std::string ckey;
+        if (raw_body.size() >= 128 && raw_body.size() <= 512 * 1024) {
+            ckey.reserve(raw_body.size() + 16);
+            ckey.append(ep_name).push_back('|');
+            ckey.append(raw_body);
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            for (auto it = exact_lru_.begin(); it != exact_lru_.end(); ++it) {
+                if (it->key == ckey) {
+                    ParsedPrompt hit = it->val;
+                    if (it != exact_lru_.begin()) {
+                        ExactEntry e = std::move(*it);
+                        exact_lru_.erase(it);
+                        exact_lru_.push_front(std::move(e));
+                    }
+                    if (hit.random_seed && hit.temperature > 1e-6f) {
+                        hit.seed = ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFull);
+                    }
+                    return hit;
+                }
+            }
+        }
+
         ParsedPrompt res;
         // Inject "_endpoint" cleanly into the JSON object before sending 1 line to helper
         std::string line;
@@ -183,14 +240,18 @@ public:
         }
         line.push_back('\n');
 
+        // Route long prompts (>4KB) to worker 0 so 2-level \n\n BPE prefix LRU always hits warm,
+        // and round-robin short burst prompts (c32/c64) across all 4 workers in parallel!
+        int wi = (raw_body.size() > 4096 || n_workers_ <= 1) ? 0 : (int)(rr_.fetch_add(1, std::memory_order_relaxed) % (uint32_t)n_workers_);
+        auto& w = workers_[wi];
         std::string resp;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (to_child_ < 0 || !from_fp_) { res.error = "tokenizer helper unavailable"; return res; }
-            if (!write_all(to_child_, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
+            std::lock_guard<std::mutex> lk(w.mu);
+            if (w.to_child < 0 || !w.from_fp) { res.error = "tokenizer helper unavailable"; return res; }
+            if (!write_all(w.to_child, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
             char* lbuf = nullptr;
             size_t cap = 0;
-            ssize_t n = getline(&lbuf, &cap, from_fp_);
+            ssize_t n = getline(&lbuf, &cap, w.from_fp);
             if (n > 0) resp.assign(lbuf, (size_t)n);
             free(lbuf);
         }
@@ -235,7 +296,9 @@ public:
         if ((p = find_val("top_k")) != std::string::npos) res.top_k = (int)std::strtol(resp.c_str() + p, nullptr, 10);
         if ((p = find_val("seed")) != std::string::npos && resp.compare(p, 4, "null") != 0) {
             res.seed = (uint64_t)std::strtoull(resp.c_str() + p, nullptr, 10);
+            res.random_seed = false;
         } else {
+            res.random_seed = true;
             res.seed = (res.temperature > 1e-6f)
                 ? ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFull)
                 : 42ull;
@@ -252,6 +315,11 @@ public:
             }
         }
         res.ok = !res.ids.empty();
+        if (res.ok && !ckey.empty()) {
+            std::lock_guard<std::mutex> lk(cache_mu_);
+            exact_lru_.push_front(ExactEntry{std::move(ckey), res});
+            if (exact_lru_.size() > 16u) exact_lru_.pop_back();
+        }
         return res;
     }
 };
@@ -261,7 +329,7 @@ public:
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[72] = {};
+    int32_t toks[136] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -453,14 +521,14 @@ public:
     // eliminating redundant lazy slot allocations, residency commits (+55ms!), and unnecessary 32K upgrades!
     // Move 37 R7: Live-Prefix-Aware + Capacity-Aware Lowest-ID Slot Picker!
     // Lands warm exact & warm tail-edit prompts directly on the free slot holding their KV (0.0 ms DMA!)
-    uint32_t pick_free_slot(uint32_t need_ctx, const int32_t* p_ids = nullptr, uint32_t plen = 0u) {
+    uint32_t pick_free_slot(uint32_t need_ctx, const int32_t* p_ids = nullptr, uint32_t plen = 0u, bool greedy = false) {
         size_t best_idx = 0;
         uint32_t best_match = 0u;
         bool best_fits = false;
         uint32_t best_id = UINT32_MAX;
         for (size_t i = 0; i < free_slots.size(); ++i) {
             uint32_t id = free_slots[i];
-            uint32_t m = (p_ids && plen >= 65u) ? eng->live_prefix_match_len(id, p_ids, plen) : 0u;
+            uint32_t m = (p_ids && plen >= 64u) ? eng->live_prefix_match_len(id, p_ids, plen, greedy) : 0u;
             bool fits = (id < eng->kv_slots.size() && eng->kv_slots[id].cap_ctx >= need_ctx);
             bool better = false;
             if (m > best_match) better = true;
@@ -492,10 +560,10 @@ public:
                 }
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
-                // Zero-penalty c1 / full-burst c4/c8/c16 coalescing:
-                // Only wait (up to 25 ms) if OTHER HTTP threads are actively tokenizing right now!
+                // Zero-penalty c1 / full-burst c4/c8/c16/c32/c64 coalescing:
+                // Only wait (up to 150 ms) if OTHER HTTP threads are actively tokenizing right now!
                 if (inflight_tok.load(std::memory_order_acquire) > 0u && pending.size() < free_slots.size()) {
-                    pend_cv.wait_for(lk, std::chrono::milliseconds(40), [&]() {
+                    pend_cv.wait_for(lk, std::chrono::milliseconds(150), [&]() {
                         return (inflight_tok.load(std::memory_order_acquire) == 0u) ||
                                (pending.size() >= free_slots.size()) || stop_flag.load();
                     });
@@ -556,7 +624,7 @@ public:
             for (auto& req : solo_reqs) {
                 if (req->cancelled.load(std::memory_order_relaxed)) continue;
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
-                uint32_t sid = pick_free_slot(plen + 512u, req->prompt_ids.data(), plen);
+                uint32_t sid = pick_free_slot(plen + 512u, req->prompt_ids.data(), plen, req->sp.temperature <= 1e-6f);
                 uint32_t cached = 0;
                 int32_t first_tok = eng->prefill(sid, req->prompt_ids.data(), plen, req->sp, &cached);
                 finish_admitted_slot(sid, req, plen, cached, first_tok);
@@ -597,8 +665,8 @@ public:
                 uint32_t sid = it->first;
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
-                int32_t out_buf[72];
-                int n_em = eng->decode_step_mtp(sid, out_buf, std::min(rem, 64), -1);
+                int32_t out_buf[136];
+                int n_em = eng->decode_step_mtp(sid, out_buf, std::min(rem, 128), -1);
                 sync_stats();
                 if (n_em <= 0 || handle_tokens(sl, out_buf, n_em)) {
                     active.erase(sid);
@@ -1392,7 +1460,7 @@ int main(int argc, char** argv) {
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8119;
     uint32_t max_ctx = getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u;
-    uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 32u;
+    uint32_t slots = getenv("SLOTS") ? (uint32_t)atoi(getenv("SLOTS")) : 64u;
     std::string metallib;
     std::string repo_dir = ".";
 
@@ -1421,7 +1489,7 @@ int main(int argc, char** argv) {
         struct stat st_lib{}, st_src{};
         if (stat(cand_lib.c_str(), &st_lib) == 0) {
             lib_fresh = true;
-            const char* srcs[] = {"common.metal", "kernels_glm53_4bit.metal", "kernels_r4.metal", "kernels_r6.metal"};
+            const char* srcs[] = {"common.metal", "kernels_glm53_4bit.metal", "kernels_r4.metal", "kernels_r6.metal", "kernels_r8.metal"};
             for (const char* fn : srcs) {
                 std::string spath = repo_dir + "/metal/" + fn;
                 if (stat(spath.c_str(), &st_src) == 0 && st_src.st_mtime > st_lib.st_mtime) {
