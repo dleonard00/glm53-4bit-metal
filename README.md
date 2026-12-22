@@ -1,5 +1,7 @@
 # glm53-4bit-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom C++20 and Apple Metal 4.1 inference engine and native HTTP server for **[`mlx-community/GLM-5.3-4bit`](https://huggingface.co/mlx-community/GLM-5.3-4bit)** (quantized from [`zai-org/GLM-5.3`](https://huggingface.co/zai-org/GLM-5.3)), built and optimized specifically for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**.
 
 GLM-5.3 is a massive 744-billion-parameter Mixture-of-Experts model (40 billion active parameters per token, ~395 GB on disk in Apple's 4-bit **MLX** quantized format). This engine fits the entire 744B model, its full 16-bit precision (**BF16**) conversation memory cache, and optional 4-bit multi-token prediction heads cleanly inside unified memory with **0 MB of disk swap**—delivering **1.9x faster single-user generation**, **2.7x faster 4K prompt reading**, and **64 simultaneous users** with 100% mathematically lossless output.
@@ -114,4 +116,4 @@ curl -s http://127.0.0.1:8119/v1/messages \
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
