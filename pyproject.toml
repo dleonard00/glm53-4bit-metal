@@ -3,6 +3,8 @@ name = "glm53-4bit-metal"
 version = "0.1.0"
 description = "Bare-Metal Metal 4.1 + NAX Engine for GLM-5.3-4bit (GlmMoeDsaForCausalLM + 4-bit MTP) on Apple M5 Ultra"
 requires-python = ">=3.12"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi",
     "uvicorn[standard]",
