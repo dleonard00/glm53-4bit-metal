@@ -151,7 +151,9 @@ def main():
             for m in messages:
                 role = m.get("role", "user")
                 content = m.get("content", "")
-                if isinstance(content, list):
+                if content is None:
+                    content = ""
+                elif isinstance(content, list):
                     parts = []
                     for p in content:
                         if isinstance(p, str):
@@ -159,7 +161,34 @@ def main():
                         elif isinstance(p, dict) and p.get("type") == "text":
                             parts.append(p.get("text", ""))
                     content = "".join(parts)
-                norm_msgs.append({"role": role, "content": content})
+                nm = {"role": role, "content": content}
+                if m.get("tool_calls"):
+                    norm_tcs = []
+                    for tc in m["tool_calls"]:
+                        if not isinstance(tc, dict):
+                            continue
+                        tc_copy = dict(tc)
+                        fn = tc_copy.get("function")
+                        if isinstance(fn, dict):
+                            fn_copy = dict(fn)
+                            args = fn_copy.get("arguments")
+                            if isinstance(args, str):
+                                try:
+                                    fn_copy["arguments"] = json.loads(args)
+                                except Exception:
+                                    fn_copy["arguments"] = {}
+                            elif args is None:
+                                fn_copy["arguments"] = {}
+                            tc_copy["function"] = fn_copy
+                        norm_tcs.append(tc_copy)
+                    nm["tool_calls"] = norm_tcs
+                if m.get("tool_call_id") is not None:
+                    nm["tool_call_id"] = m["tool_call_id"]
+                if m.get("name") is not None:
+                    nm["name"] = m["name"]
+                if isinstance(m.get("reasoning_content"), str):
+                    nm["reasoning_content"] = m["reasoning_content"]
+                norm_msgs.append(nm)
 
             rendered = tok.apply_chat_template(
                 norm_msgs, tokenize=False, add_generation_prompt=True, **tpl_kwargs
