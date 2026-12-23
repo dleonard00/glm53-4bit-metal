@@ -15,14 +15,16 @@ All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB uni
 | Benchmark | Stock Baseline (`mlx-lm`) | `glm53-4bit-metal` | Improvement |
 | --- | ---: | ---: | --- |
 | **Single-User Speed (deterministic)** | 26.2 tokens/s | **50.5 tokens/s** (**52.2** thinking / **58.0** CLI) | **1.9x faster** |
-| **Single-User Speed (creative, temp 0.6 / 1.0)** | — | **39.8** / **46.3 tokens/s** | 100% lossless sampling |
-| **Code & File Editing (verbatim edits)** | 26.2 tokens/s | **168.4 tokens/s** (140.6 full 423-token file) | **6.4x faster** |
-| **16 Simultaneous Users** | — | **133.4 tokens/s** end-to-end (**161.9** combined) | **5.1x** vs 1-user baseline |
-| **32 Simultaneous Users** | — | **191.1 tokens/s** end-to-end (**230.4** combined) | **7.3x** vs 1-user baseline |
-| **64 Simultaneous Users** | — | **274.8 tokens/s** end-to-end (**348.7** combined) | **10.5x** vs 1-user baseline |
-| **4K Prompt Reading (cold / exact repeat)** | 419.7 tokens/s | **1,139.7 tokens/s** / **1.8 ms** repeat | **2.7x faster** cold |
-| **16K Prompt Reading (cold / exact repeat)** | — | **1,054.3 tokens/s** / **2.2 ms** repeat | **7,280x** warm vs cold, 3/3 needle pass |
-| **Cold Startup / Peak Memory** | 33.4 s (no HTTP) | **38.6 s** HTTP ready / **~395.1 GB** RAM | **0 MB** swap growth (64 slots) |
+| **Single-User Speed (creative, temp 0.6 / 1.0)** | 25.9 / 25.9 tokens/s | **39.8** / **46.3 tokens/s** | **1.5x / 1.8x faster** (100% lossless) |
+| **Code & File Editing (verbatim edits)** | 25.1 tokens/s *(20.7 e2e)* | **168.4 tokens/s** (140.6 full 423-token file) | **6.7x faster** |
+| **16 Simultaneous Users** | 65.4 e2e / 80.0 comb *(9/16 OK)* | **133.4 tokens/s** end-to-end (**161.9** combined) | **2.0x** e2e / **2.0x** comb (16/16 OK) |
+| **32 Simultaneous Users** | 82.7 e2e / 92.9 comb *(19/32 OK)* | **191.1 tokens/s** end-to-end (**230.4** combined) | **2.3x** e2e / **2.5x** comb (32/32 OK) |
+| **64 Simultaneous Users** | 83.0 e2e / 96.8 comb *(22/64 OK)* | **274.8 tokens/s** end-to-end (**348.7** combined) | **3.3x** e2e / **3.6x** comb (64/64 OK) |
+| **4K Prompt Reading (cold / exact repeat)** | 419.7 tokens/s *(492.2 at 7.4K)* / 127.6 ms | **1,139.7 tokens/s** / **1.8 ms** repeat | **2.7x faster** cold (**71x** repeat) |
+| **16K Prompt Reading (cold / exact repeat)** | 211.3 tokens/s *(29.8K tok)* / 210.1 ms | **1,054.3 tokens/s** / **2.2 ms** repeat | **5.0x** cold (**95x** repeat), 3/3 needle pass |
+| **Cold Startup / Peak Memory** | 67.9 s HTTP / 370.1 GiB *(+108.5 MB swap)* | **38.6 s** HTTP ready / **~395.1 GB** RAM | **1.8x faster** HTTP start; **0 MB** swap (64 slots) |
+
+*Note on stock `mlx_lm.server` concurrency & memory: under burst concurrency, Python's `ThreadingHTTPServer` dropped/reset connections (`c16`: 9/16 OK, `c32`: 19/32 OK, `c64`: 22/64 OK), and the stock server reached `370.1 GiB` peak RSS with `+108.5 MB` swap delta (`460.3 ms` 4K / `1,220.1 ms` 16K tail-edit latency).*
 
 ## What This Engine Accomplishes
 
@@ -39,6 +41,15 @@ All measurements were verified on a single Apple M5 Ultra Mac Studio (512 GB uni
 - **GPU-Chained Multi-Token Prediction + Escalating Code-Edit Lookup:** Native 4-bit multi-token prediction drafts multiple candidate tokens inside GPU-chained command buffers with no CPU round-trips in between, paired with an online statistical pruner that adapts draft depth to live acceptance rates. For code editing, prompt-lookup decoding matches phrases across edit boundaries and escalates up to 127 verified tokens per pass.
 - **Single Elastic 64-Slot Conversation Memory Pool:** A demand-paged contiguous memory pool shares 128K tokens of virtual capacity dynamically across up to 64 active users (for example, 64 users at 2K tokens or 4 users at 32K tokens) with live in-place resizing and zero startup allocation stalls.
 - **Deferred Post-First-Token Prefix Caching:** Exact-repeat snapshots save asynchronously on the GPU *after* the first token is already sent to the client—adding zero latency to cold prompts while cutting warm repeat latency to **1.8 ms** (4K) and **2.2 ms** (16K). Live-slot prefix reuse and a 4-worker parallel tokenizer pool also cut warm tail-edit latency by 24%.
+
+## Quality & Accuracy (gBench)
+
+Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
+
+- **Golden Set Gate:** **PASS 14/14** (100% pass across deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
+- **Tier 2 Benchmark Suite (`8/8` text suites):** **65.9%** raw overall → **65.9%** nuanced adjusted overall (**+0.0 pts**; 26 `answer_in_thinking` items under standard reasoning budget on `ARC-AGI`/`AMC/AIME`).
+- **Standout Suites:** `MMLU-Redux` **100.0%**, `GSM8K` **100.0%**, `Multilingual MMLU` **80.0%**, `AMC/AIME` **70.0%**, `SEAL-Tools` **70.0%**.
+- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
 
 ## Development Methodology
 
