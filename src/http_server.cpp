@@ -1865,7 +1865,9 @@ int main(int argc, char** argv) {
     signal(SIGTERM, on_signal);
     setvbuf(stdout, nullptr, _IONBF, 0);
 
-    std::string model_dir = getenv("MODEL_DIR") ? getenv("MODEL_DIR") : "/Users/Shared/ai/models/zhipu/GLM-5.3-4bit-MTP";
+    std::string home_dir = getenv("HOME") ? getenv("HOME") : ".";
+    std::string model_dir = getenv("MODEL_DIR") ? getenv("MODEL_DIR")
+                          : (getenv("GLM53_MODEL") ? getenv("GLM53_MODEL") : (home_dir + "/models/zhipu/GLM-5.3-4bit-MTP"));
     std::string model_name = getenv("MODEL_NAME") ? getenv("MODEL_NAME") : "GLM-5.3-4bit";
     std::string host = getenv("HOST") ? getenv("HOST") : "0.0.0.0";
     int port = getenv("PORT") ? atoi(getenv("PORT")) : 8119;

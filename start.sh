@@ -2,21 +2,11 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -f "$DIR/.env" ]]; then set -a; source "$DIR/.env"; set +a; fi
 PORT="${PORT:-${GLM53_PORT:-8119}}"
 HOST="${HOST:-${GLM53_HOST:-0.0.0.0}}"
 MAX_CTX="${MAX_CTX:-${GLM53_MAX_CTX:-32768}}"
 SLOTS="${SLOTS:-${GLM53_SLOTS:-64}}"
-if [[ -z "${MODEL_DIR:-}" && -z "${GLM53_MODEL:-}" ]]; then
-    for cand in \
-        "/Users/Shared/ai/models/zhipu/GLM-5.3-4bit-MTP" \
-        "$HOME/apps/ai/models/zhipu/GLM-5.3-4bit-MTP" \
-        "$HOME/models/zhipu/GLM-5.3-4bit-MTP"; do
-        if [[ -d "$cand" ]]; then
-            MODEL_DIR="$cand"
-            break
-        fi
-    done
-fi
 MODEL_DIR="${MODEL_DIR:-${GLM53_MODEL:-$HOME/models/zhipu/GLM-5.3-4bit-MTP}}"
 MODEL_NAME="${MODEL_NAME:-${GLM53_MODEL_NAME:-GLM-5.3-4bit}}"
 MTP_DIR="${MTP_DIR:-${GLM53_MTP_DIR:-}}"
